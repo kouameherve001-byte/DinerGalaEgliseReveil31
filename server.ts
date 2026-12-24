@@ -346,6 +346,9 @@ const HOSTINGER_FILES: Array<{ name: string; description: string }> = [
   { name: 'api.php', description: 'API REST PHP 8+ avec transactions FOR UPDATE' },
   { name: '.htaccess', description: 'Force HTTPS et protège config.php / schema.sql' },
   { name: 'index.html', description: 'Interface autonome prête pour public_html' },
+  { name: 'styles.css', description: 'Mise en forme de l’interface' },
+  { name: 'html5-qrcode.min.js', description: 'Lecteur de QR codes (caméra)' },
+  { name: 'qrcode.min.js', description: 'Générateur des QR codes des billets' },
   { name: 'README_HOSTINGER.md', description: 'Guide de déploiement en 5 étapes' },
 ];
 

@@ -60,57 +60,130 @@ function getBearerToken(): ?string
     return null;
 }
 
-function getStoredPinHash(PDO $pdo): string
+const ROLE_ORGANIZER = 'organisateur';
+const ROLE_VOLUNTEER = 'benevole';
+const PAYMENT_METHODS = ['Espèces', 'Mobile Money', 'Virement'];
+const MIN_PIN_LENGTH = 6;
+const MAX_LOGIN_FAILURES = 5;
+const LOGIN_BLOCK_SECONDS = 300;
+
+function getSetting(PDO $pdo, string $key): string
 {
-    if (defined('ADMIN_PIN_HASH') && ADMIN_PIN_HASH !== '') {
-        return ADMIN_PIN_HASH;
-    }
     $stmt = $pdo->prepare('SELECT setting_value FROM app_settings WHERE setting_key = :k LIMIT 1');
-    $stmt->execute([':k' => 'admin_pin_hash']);
-    $row = $stmt->fetch();
-    return $row ? (string)$row['setting_value'] : '';
+    $stmt->execute([':k' => $key]);
+    $value = $stmt->fetchColumn();
+    return $value === false ? '' : (string)$value;
 }
 
-function createSession(PDO $pdo, string $agentName): string
+/** PIN organisateur : celui défini au premier lancement. */
+function getOrganizerPinHash(PDO $pdo): string
+{
+    return ADMIN_PIN_HASH !== '' ? ADMIN_PIN_HASH : getSetting($pdo, 'admin_pin_hash');
+}
+
+function requireValidNewPin(string $pin): void
+{
+    if (strlen($pin) < MIN_PIN_LENGTH || strlen($pin) > 32) {
+        jsonResponse(['error' => 'Le code PIN doit contenir entre ' . MIN_PIN_LENGTH . ' et 32 caractères.'], 400);
+    }
+}
+
+/**
+ * Compte la tentative AVANT de vérifier le PIN, pour que des essais simultanés ne contournent pas la limite.
+ * Retourne le nombre d'essais restants, ou répond 429 si l'adresse est bloquée.
+ */
+function registerLoginAttempt(PDO $pdo, string $ipHash): int
+{
+    $now = date('Y-m-d H:i:s');
+    $cut = date('Y-m-d H:i:s', time() - LOGIN_BLOCK_SECONDS);
+
+    $purge = $pdo->prepare('DELETE FROM login_attempts WHERE last_at < :cut');
+    $purge->execute([':cut' => $cut]);
+
+    // Au-delà de la limite, last_at ne bouge plus : le blocage dure 5 minutes et ne se prolonge pas
+    $stmt = $pdo->prepare(
+        'INSERT INTO login_attempts (ip_hash, attempts, last_at) VALUES (:h, 1, :now1)
+         ON DUPLICATE KEY UPDATE
+            last_at = IF(attempts < ' . MAX_LOGIN_FAILURES . ', :now2, last_at),
+            attempts = LEAST(attempts + 1, 100)'
+    );
+    $stmt->execute([':h' => $ipHash, ':now1' => $now, ':now2' => $now]);
+
+    $read = $pdo->prepare('SELECT attempts, last_at FROM login_attempts WHERE ip_hash = :h');
+    $read->execute([':h' => $ipHash]);
+    $row = $read->fetch();
+    $attempts = $row ? (int)$row['attempts'] : 1;
+
+    if ($attempts > MAX_LOGIN_FAILURES) {
+        $wait = max(1, (int)ceil((strtotime((string)$row['last_at']) + LOGIN_BLOCK_SECONDS - time()) / 60));
+        jsonResponse(['error' => "Trop d’essais incorrects. Réessayez dans {$wait} min."], 429);
+    }
+    return MAX_LOGIN_FAILURES - $attempts;
+}
+
+function createSession(PDO $pdo, string $agentName, string $role): string
 {
     $token = bin2hex(random_bytes(32));
-    $tokenHash = hash('sha256', $token);
     $expiresAt = date('Y-m-d H:i:s', time() + SESSION_TTL_SECONDS);
 
     // Purge opportuniste des sessions expirées
     $pdo->exec('DELETE FROM auth_sessions WHERE expires_at < NOW()');
 
     $stmt = $pdo->prepare(
-        'INSERT INTO auth_sessions (token_hash, agent_name, expires_at) VALUES (:h, :a, :e)'
+        'INSERT INTO auth_sessions (token_hash, agent_name, role, expires_at) VALUES (:h, :a, :r, :e)'
     );
     $stmt->execute([
-        ':h' => $tokenHash,
-        ':a' => mb_substr(trim($agentName) ?: 'ENTREE-1', 0, 60),
+        ':h' => hash('sha256', $token),
+        ':a' => $agentName,
+        ':r' => $role,
         ':e' => $expiresAt,
     ]);
 
     return $token;
 }
 
-function requireAuth(PDO $pdo): array
+function findSession(PDO $pdo): ?array
 {
     $token = getBearerToken();
     if ($token === null) {
-        jsonResponse(['error' => 'Authentification requise.'], 401);
+        return null;
     }
-
-    $tokenHash = hash('sha256', $token);
     $stmt = $pdo->prepare(
-        'SELECT agent_name, expires_at FROM auth_sessions WHERE token_hash = :h AND expires_at > NOW() LIMIT 1'
+        'SELECT agent_name, role FROM auth_sessions WHERE token_hash = :h AND expires_at > NOW() LIMIT 1'
     );
-    $stmt->execute([':h' => $tokenHash]);
-    $session = $stmt->fetch();
+    $stmt->execute([':h' => hash('sha256', $token)]);
+    return $stmt->fetch() ?: null;
+}
 
-    if (!$session) {
-        jsonResponse(['error' => 'Session expirée ou invalide. Veuillez vous reconnecter.'], 401);
+/**
+ * Ce qu'un poste a le droit de voir. Un bénévole ne reçoit ni montant, ni téléphone, ni e-mail,
+ * ni notes, ni jeton QR (qui permettrait de fabriquer un billet).
+ */
+function participantView(array $p, bool $isOrganizer): array
+{
+    if ($isOrganizer) {
+        return $p;
     }
+    return array_intersect_key($p, array_flip([
+        'id', 'ticket_code', 'full_name', 'seats', 'table_name', 'payment_status', 'checkin_status', 'scanned_at', 'scanned_by',
+    ]));
+}
 
-    return $session;
+function logScan(PDO $pdo, ?array $p, string $code, string $result, string $message, string $agentName, string $now): void
+{
+    $stmt = $pdo->prepare(
+        'INSERT INTO scan_logs (participant_id, ticket_code, guest_name, result, message, agent_name, scanned_at)
+         VALUES (:pid, :tc, :gn, :r, :m, :a, :dt)'
+    );
+    $stmt->execute([
+        ':pid' => $p['id'] ?? null,
+        ':tc' => mb_substr($p['ticket_code'] ?? $code, 0, 64),
+        ':gn' => $p['full_name'] ?? null,
+        ':r' => $result,
+        ':m' => mb_substr($message, 0, 255),
+        ':a' => $agentName,
+        ':dt' => $now,
+    ]);
 }
 
 function nextTicketCode(PDO $pdo): string
@@ -152,37 +225,21 @@ try {
 
     // ---- État d'authentification (public) ----
     if ($action === 'auth/status' && $method === 'GET') {
-        $pinHash = getStoredPinHash($pdo);
-        $token = getBearerToken();
-        $authenticated = false;
-        $agentName = 'ENTREE-1';
-
-        if ($token !== null) {
-            $stmt = $pdo->prepare(
-                'SELECT agent_name FROM auth_sessions WHERE token_hash = :h AND expires_at > NOW() LIMIT 1'
-            );
-            $stmt->execute([':h' => hash('sha256', $token)]);
-            $sess = $stmt->fetch();
-            if ($sess) {
-                $authenticated = true;
-                $agentName = (string)$sess['agent_name'];
-            }
-        }
-
+        $current = findSession($pdo);
         jsonResponse([
-            'configured' => $pinHash !== '',
-            'authenticated' => $authenticated,
-            'agentName' => $agentName,
+            'configured' => getOrganizerPinHash($pdo) !== '',
+            'authenticated' => $current !== null,
+            'role' => $current['role'] ?? null,
+            'agentName' => $current['agent_name'] ?? 'ENTREE-1',
             'eventName' => EVENT_NAME,
             'eventVenue' => EVENT_VENUE,
             'eventDateLabel' => EVENT_DATE_LABEL,
-            'ticketPriceFcfa' => TICKET_PRICE_FCFA,
         ]);
     }
 
-    // ---- Configuration initiale unique du code PIN ----
+    // ---- Configuration initiale unique du code PIN organisateur ----
     if ($action === 'auth/setup' && $method === 'POST') {
-        if (getStoredPinHash($pdo) !== '') {
+        if (getOrganizerPinHash($pdo) !== '') {
             jsonResponse(['error' => 'Le code PIN est déjà configuré.'], 409);
         }
 
@@ -190,9 +247,7 @@ try {
         $pin = trim((string)($body['pin'] ?? ''));
         $agentName = sanitizeAgentName((string)($body['agentName'] ?? 'ENTREE-1'));
 
-        if (strlen($pin) < 4 || strlen($pin) > 32) {
-            jsonResponse(['error' => 'Le code PIN doit contenir entre 4 et 32 caractères.'], 400);
-        }
+        requireValidNewPin($pin);
 
         $hash = password_hash($pin, PASSWORD_DEFAULT);
         $stmt = $pdo->prepare(
@@ -200,14 +255,14 @@ try {
         );
         $stmt->execute([':h' => $hash]);
 
-        $token = createSession($pdo, $agentName);
-        jsonResponse(['token' => $token, 'agentName' => $agentName], 201);
+        $token = createSession($pdo, $agentName, ROLE_ORGANIZER);
+        jsonResponse(['token' => $token, 'agentName' => $agentName, 'role' => ROLE_ORGANIZER], 201);
     }
 
-    // ---- Connexion bénévole ----
+    // ---- Connexion : le code PIN saisi détermine le rôle ----
     if ($action === 'auth/login' && $method === 'POST') {
-        $pinHash = getStoredPinHash($pdo);
-        if ($pinHash === '') {
+        $organizerHash = getOrganizerPinHash($pdo);
+        if ($organizerHash === '') {
             jsonResponse(['error' => 'Veuillez d’abord configurer le code PIN initial.'], 409);
         }
 
@@ -215,13 +270,28 @@ try {
         $pin = trim((string)($body['pin'] ?? ''));
         $agentName = sanitizeAgentName((string)($body['agentName'] ?? 'ENTREE-1'));
 
-        if (!password_verify($pin, $pinHash)) {
-            usleep(250000); // Ralentit les tentatives par force brute
-            jsonResponse(['error' => 'Code PIN incorrect.'], 401);
+        $ipHash = hash('sha256', (string)($_SERVER['REMOTE_ADDR'] ?? ''));
+        $remaining = registerLoginAttempt($pdo, $ipHash);
+
+        $volunteerHash = getSetting($pdo, 'volunteer_pin_hash');
+        $role = null;
+        if (password_verify($pin, $organizerHash)) {
+            $role = ROLE_ORGANIZER;
+        } elseif ($volunteerHash !== '' && password_verify($pin, $volunteerHash)) {
+            $role = ROLE_VOLUNTEER;
         }
 
-        $token = createSession($pdo, $agentName);
-        jsonResponse(['token' => $token, 'agentName' => $agentName]);
+        if ($role === null) {
+            jsonResponse(['error' => $remaining > 0
+                ? "Code PIN incorrect. Essais restants : {$remaining}."
+                : 'Code PIN incorrect. Connexion bloquée pendant 5 minutes.'], 401);
+        }
+
+        $clear = $pdo->prepare('DELETE FROM login_attempts WHERE ip_hash = :h');
+        $clear->execute([':h' => $ipHash]);
+
+        $token = createSession($pdo, $agentName, $role);
+        jsonResponse(['token' => $token, 'agentName' => $agentName, 'role' => $role]);
     }
 
     // ---- Déconnexion ----
@@ -234,8 +304,58 @@ try {
         jsonResponse(['ok' => true]);
     }
 
-    // Toutes les routes ci-dessous nécessitent une session bénévole valide
-    $session = requireAuth($pdo);
+    // Toutes les routes ci-dessous nécessitent une session valide
+    $session = findSession($pdo);
+    if ($session === null) {
+        jsonResponse(['error' => 'Session expirée ou invalide. Veuillez vous reconnecter.'], 401);
+    }
+    $isOrganizer = $session['role'] === ROLE_ORGANIZER;
+    $agentName = (string)$session['agent_name'];
+
+    // Refus par défaut : un bénévole n'accède qu'à ces trois actions
+    if (!$isOrganizer && !in_array($action, ['stats', 'participants/lookup', 'scan'], true)) {
+        jsonResponse(['error' => 'Action réservée à un organisateur.'], 403);
+    }
+
+    // ---- Codes PIN (organisateur) ----
+    if ($action === 'auth/pins' && $method === 'GET') {
+        jsonResponse(['volunteerConfigured' => getSetting($pdo, 'volunteer_pin_hash') !== '']);
+    }
+
+    if ($action === 'auth/pins' && $method === 'POST') {
+        $body = readJsonBody();
+        $target = (string)($body['role'] ?? '');
+        $newPin = trim((string)($body['new_pin'] ?? ''));
+        $organizerHash = getOrganizerPinHash($pdo);
+
+        if (!in_array($target, [ROLE_ORGANIZER, ROLE_VOLUNTEER], true)) {
+            jsonResponse(['error' => 'Rôle invalide.'], 400);
+        }
+        if ($target === ROLE_ORGANIZER && ADMIN_PIN_HASH !== '') {
+            jsonResponse(['error' => 'Le PIN organisateur est fixé dans config.php.'], 409);
+        }
+        requireValidNewPin($newPin);
+        if (!password_verify(trim((string)($body['current_pin'] ?? '')), $organizerHash)) {
+            usleep(500000);
+            jsonResponse(['error' => 'PIN organisateur actuel incorrect.'], 403);
+        }
+        $otherHash = $target === ROLE_VOLUNTEER ? $organizerHash : getSetting($pdo, 'volunteer_pin_hash');
+        if ($otherHash !== '' && password_verify($newPin, $otherHash)) {
+            jsonResponse(['error' => 'Les deux rôles doivent avoir des codes PIN différents.'], 400);
+        }
+
+        $pdo->beginTransaction();
+        $stmt = $pdo->prepare('REPLACE INTO app_settings (setting_key, setting_value) VALUES (:k, :v)');
+        $stmt->execute([
+            ':k' => $target === ROLE_ORGANIZER ? 'admin_pin_hash' : 'volunteer_pin_hash',
+            ':v' => password_hash($newPin, PASSWORD_DEFAULT),
+        ]);
+        // L'ancien code ne doit plus donner accès : on ferme les sessions de ce rôle, sauf celle-ci
+        $stmt = $pdo->prepare('DELETE FROM auth_sessions WHERE role = :r AND token_hash <> :h');
+        $stmt->execute([':r' => $target, ':h' => hash('sha256', (string)getBearerToken())]);
+        $pdo->commit();
+        jsonResponse(['ok' => true]);
+    }
 
     // ---- Tableau de bord / KPI temps réel ----
     if ($action === 'stats' && $method === 'GET') {
@@ -262,6 +382,18 @@ try {
             ORDER BY scanned_at DESC, id DESC
             LIMIT 25
         ")->fetchAll();
+
+        if (!$isOrganizer) {
+            // Sans montant ni nombre de billets payés, qui permettrait de déduire les recettes
+            jsonResponse([
+                'totalTickets' => (int)$kpi['totalTickets'],
+                'checkedInTickets' => $checkedIn,
+                'recentLogs' => array_map(
+                    static fn(array $l): array => array_intersect_key($l, array_flip(['id', 'guest_name', 'result', 'agent_name', 'scanned_at'])),
+                    $logs
+                ),
+            ]);
+        }
 
         jsonResponse([
             'totalTickets' => (int)$kpi['totalTickets'],
@@ -344,10 +476,10 @@ try {
         $stmt = $pdo->prepare("
             INSERT INTO participants (
                 ticket_code, qr_token, full_name, phone, email, seats, table_name,
-                amount_fcfa, payment_status, payment_method, notes
+                amount_fcfa, payment_status, payment_method, notes, paid_at, paid_by
             ) VALUES (
                 :code, :token, :name, :phone, :email, :seats, :tbl,
-                :amount, :pstatus, :pmethod, :notes
+                :amount, :pstatus, :pmethod, :notes, :paidat, :paidby
             )
         ");
         $stmt->execute([
@@ -362,6 +494,8 @@ try {
             ':pstatus' => $paymentStatus,
             ':pmethod' => $paymentMethod,
             ':notes' => $notes ? mb_substr($notes, 0, 255) : null,
+            ':paidat' => $paymentStatus === 'PAYÉ' ? date('Y-m-d H:i:s') : null,
+            ':paidby' => $paymentStatus === 'PAYÉ' ? $agentName : null,
         ]);
 
         $newId = (int)$pdo->lastInsertId();
@@ -372,33 +506,104 @@ try {
         jsonResponse(['participant' => $fetch->fetch()], 201);
     }
 
-    // ---- Mise à jour d'un participant (ex: valider le paiement) ----
-    if ($action === 'participants/update' && ($method === 'PATCH' || $method === 'POST')) {
+    // ---- Corriger un paiement : changer le mode, ou remettre en attente ----
+    if ($action === 'participants/update' && $method === 'POST') {
         $body = readJsonBody();
         $id = (int)($body['id'] ?? 0);
-        if ($id <= 0) {
-            jsonResponse(['error' => 'Identifiant participant invalide.'], 400);
+
+        if (($body['payment_status'] ?? '') === 'EN ATTENTE') {
+            $stmt = $pdo->prepare(
+                "UPDATE participants SET payment_status = 'EN ATTENTE', paid_at = NULL, paid_by = NULL WHERE id = :id"
+            );
+            $stmt->execute([':id' => $id]);
+        } elseif (in_array($body['payment_method'] ?? '', PAYMENT_METHODS, true)) {
+            $stmt = $pdo->prepare('UPDATE participants SET payment_method = :pm WHERE id = :id');
+            $stmt->execute([':pm' => $body['payment_method'], ':id' => $id]);
+        } else {
+            jsonResponse(['error' => 'Modification invalide.'], 400);
         }
-
-        $paymentStatus = isset($body['payment_status']) && $body['payment_status'] === 'PAYÉ' ? 'PAYÉ' : 'EN ATTENTE';
-        $paymentMethod = in_array($body['payment_method'] ?? '', ['Espèces', 'Mobile Money', 'Virement'], true)
-            ? (string)$body['payment_method']
-            : 'Espèces';
-        $tableName = isset($body['table_name']) ? (trim((string)$body['table_name']) ?: null) : null;
-
-        $stmt = $pdo->prepare(
-            'UPDATE participants SET payment_status = :ps, payment_method = :pm, table_name = :tn WHERE id = :id'
-        );
-        $stmt->execute([
-            ':ps' => $paymentStatus,
-            ':pm' => $paymentMethod,
-            ':tn' => $tableName ? mb_substr($tableName, 0, 60) : null,
-            ':id' => $id,
-        ]);
 
         $fetch = $pdo->prepare('SELECT * FROM participants WHERE id = :id');
         $fetch->execute([':id' => $id]);
-        jsonResponse(['participant' => $fetch->fetch()]);
+        $participant = $fetch->fetch();
+        if (!$participant) {
+            jsonResponse(['error' => 'Participant introuvable.'], 404);
+        }
+        jsonResponse(['participant' => $participant]);
+    }
+
+    // ---- Encaisser la totalité, et faire entrer l'invité si demandé ----
+    if ($action === 'participants/collect' && $method === 'POST') {
+        $body = readJsonBody();
+        $paymentMethod = (string)($body['payment_method'] ?? '');
+        $admit = ($body['admit'] ?? false) === true;
+        if (!in_array($paymentMethod, PAYMENT_METHODS, true)) {
+            jsonResponse(['error' => 'Choisissez un mode de paiement.'], 400);
+        }
+
+        $pdo->beginTransaction();
+        $stmt = $pdo->prepare('SELECT * FROM participants WHERE id = :id FOR UPDATE');
+        $stmt->execute([':id' => (int)($body['id'] ?? 0)]);
+        $participant = $stmt->fetch();
+        if (!$participant) {
+            $pdo->rollBack();
+            jsonResponse(['error' => 'Participant introuvable.'], 404);
+        }
+        if ($participant['payment_status'] === 'PAYÉ') {
+            $pdo->rollBack();
+            jsonResponse(['error' => 'Ce billet est déjà payé' . ($participant['paid_by'] ? " (encaissé par {$participant['paid_by']})" : '') . '.'], 409);
+        }
+
+        $now = date('Y-m-d H:i:s');
+        $upd = $pdo->prepare(
+            "UPDATE participants SET payment_status = 'PAYÉ', payment_method = :pm, paid_at = :dt, paid_by = :a WHERE id = :id"
+        );
+        $upd->execute([':pm' => $paymentMethod, ':dt' => $now, ':a' => $agentName, ':id' => $participant['id']]);
+
+        $entered = $admit && $participant['checkin_status'] !== 'SCANNÉ';
+        if ($entered) {
+            $in = $pdo->prepare(
+                "UPDATE participants SET checkin_status = 'SCANNÉ', scanned_at = :dt, scanned_by = :a WHERE id = :id"
+            );
+            $in->execute([':dt' => $now, ':a' => $agentName, ':id' => $participant['id']]);
+            logScan($pdo, $participant, '', 'VALIDÉ', "Encaissé ({$paymentMethod}) et validé — Billet {$participant['ticket_code']}", $agentName, $now);
+        }
+        $stmt->execute([':id' => $participant['id']]);
+        $participant = $stmt->fetch();
+        $pdo->commit();
+
+        jsonResponse([
+            'status' => $entered ? 'VALID' : 'PAID',
+            'label' => $entered ? 'ENCAISSÉ ET VALIDÉ' : 'PAIEMENT ENREGISTRÉ',
+            'message' => $entered
+                ? 'Paiement reçu, l’invité peut entrer.'
+                : ($admit ? 'Paiement reçu. Cet invité était déjà entré.' : 'Le billet est payé, mais pas encore scanné.'),
+            'participant' => $participant,
+        ]);
+    }
+
+    // ---- Recherche à l'entrée : nom, numéro de billet ou téléphone (aucune validation ici) ----
+    if ($action === 'participants/lookup' && $method === 'POST') {
+        $q = trim((string)(readJsonBody()['q'] ?? ''));
+        if (mb_strlen($q) < 3) {
+            jsonResponse(['error' => 'Tapez au moins 3 caractères.'], 400);
+        }
+
+        $where = 'ticket_code = :code OR full_name LIKE :name';
+        $params = [':code' => $q, ':name' => '%' . addcslashes($q, '%_\\') . '%'];
+        // Les 10 derniers chiffres suffisent : l'indicatif (+225) peut être saisi ou non
+        $digits = substr(preg_replace('/\D+/', '', $q) ?? '', -10);
+        if (!preg_match('/\p{L}/u', $q) && strlen($digits) >= 6) {
+            $where .= " OR REPLACE(REPLACE(REPLACE(phone, ' ', ''), '.', ''), '-', '') LIKE :phone";
+            $params[':phone'] = '%' . $digits;
+        }
+
+        $stmt = $pdo->prepare("SELECT * FROM participants WHERE {$where} ORDER BY full_name ASC LIMIT 20");
+        $stmt->execute($params);
+        jsonResponse(['participants' => array_map(
+            static fn(array $p): array => participantView($p, $isOrganizer),
+            $stmt->fetchAll()
+        )]);
     }
 
     // ---- Suppression d'un participant ----
@@ -413,188 +618,76 @@ try {
         jsonResponse(['ok' => true]);
     }
 
-    // ---- SCAN QR CODE ATOMIQUE (Protection multi-téléphones FOR UPDATE) ----
+    // ---- SCAN ATOMIQUE (le verrou FOR UPDATE empêche deux téléphones de valider le même billet) ----
+    // QR code : { code } avec son jeton secret. Saisie manuelle : { participant_id }, après vérification du nom.
     if ($action === 'scan' && $method === 'POST') {
         $body = readJsonBody();
+        $participantId = (int)($body['participant_id'] ?? 0);
         $rawCode = trim((string)($body['code'] ?? ''));
-        $agentName = sanitizeAgentName((string)($body['agentName'] ?? $session['agent_name'] ?? 'ENTREE-1'));
-
-        if ($rawCode === '') {
-            jsonResponse(['error' => 'Code QR, ID billet ou téléphone requis.'], 400);
+        if ($participantId <= 0 && $rawCode === '') {
+            jsonResponse(['error' => 'QR code requis.'], 400);
         }
 
-        // Supporte le format QR JSON {"id":"GALA31-0001","token":"..."} ou direct GALA31-0001|token ou téléphone
-        $token = '';
         $ticketCode = '';
+        $qrToken = '';
         if (str_starts_with($rawCode, '{')) {
             $parsed = json_decode($rawCode, true);
-            if (is_array($parsed)) {
-                $ticketCode = trim((string)($parsed['id'] ?? ''));
-                $token = trim((string)($parsed['token'] ?? ''));
+            if (is_array($parsed) && is_scalar($parsed['id'] ?? null) && is_scalar($parsed['token'] ?? null)) {
+                $ticketCode = trim((string)$parsed['id']);
+                $qrToken = trim((string)$parsed['token']);
             }
-        } elseif (str_contains($rawCode, '|')) {
-            [$ticketCode, $token] = array_pad(explode('|', $rawCode, 2), 2, '');
-            $ticketCode = trim($ticketCode);
-            $token = trim($token);
         }
 
-        // Début de transaction SQL stricte : verrouillage de la ligne pour empêcher tout double scan simultané
-        $pdo->beginTransaction();
-
-        if ($token !== '' && $ticketCode !== '') {
-            $stmt = $pdo->prepare(
-                'SELECT * FROM participants WHERE ticket_code = :c AND qr_token = :t LIMIT 1 FOR UPDATE'
-            );
-            $stmt->execute([':c' => $ticketCode, ':t' => $token]);
-        } else {
-            // Recherche par téléphone seulement si la saisie ne contient aucune lettre (sinon c'est un ID billet)
-            $digitsOnly = preg_match('/\p{L}/u', $rawCode) ? '' : (preg_replace('/\D+/', '', $rawCode) ?? '');
-            $stmt = $pdo->prepare("
-                SELECT * FROM participants
-                WHERE ticket_code = :q1
-                   OR qr_token = :q2
-                   OR (CHAR_LENGTH(:d) >= 6 AND REPLACE(REPLACE(phone, ' ', ''), '+', '') LIKE :dl)
-                LIMIT 1
-                FOR UPDATE
-            ");
-            $stmt->execute([
-                ':q1' => $rawCode,
-                ':q2' => $rawCode,
-                ':d' => $digitsOnly,
-                ':dl' => '%' . $digitsOnly,
-            ]);
-        }
-
-        $participant = $stmt->fetch();
         $now = date('Y-m-d H:i:s');
+        $pdo->beginTransaction();
+        $participant = false;
+        if ($participantId > 0) {
+            $stmt = $pdo->prepare('SELECT * FROM participants WHERE id = :id FOR UPDATE');
+            $stmt->execute([':id' => $participantId]);
+            $participant = $stmt->fetch();
+        } elseif ($ticketCode !== '' && $qrToken !== '') {
+            // Un QR code sans jeton valide est refusé : un simple numéro de billet se devine
+            $stmt = $pdo->prepare('SELECT * FROM participants WHERE ticket_code = :c AND qr_token = :t FOR UPDATE');
+            $stmt->execute([':c' => $ticketCode, ':t' => $qrToken]);
+            $participant = $stmt->fetch();
+        }
 
         if (!$participant) {
-            $msg = 'Billet invalide ou introuvable.';
-            $logStmt = $pdo->prepare(
-                'INSERT INTO scan_logs (participant_id, ticket_code, guest_name, result, message, agent_name, scanned_at) VALUES (NULL, :tc, NULL, :r, :m, :a, :dt)'
-            );
-            $logStmt->execute([
-                ':tc' => mb_substr($rawCode, 0, 64),
-                ':r' => 'INCONNU',
-                ':m' => $msg,
-                ':a' => $agentName,
-                ':dt' => $now,
-            ]);
-            $pdo->commit();
-
-            jsonResponse([
-                'status' => 'UNKNOWN',
-                'label' => 'BILLET INVALIDE',
-                'message' => $msg,
-                'scannedAt' => $now,
-                'agentName' => $agentName,
-            ]);
-        }
-
-        if ($participant['payment_status'] !== 'PAYÉ') {
-            $due = number_format((int)$participant['amount_fcfa'], 0, ',', ' ') . ' FCFA';
-            $msg = "Paiement en attente — {$due} à régler.";
-            $logStmt = $pdo->prepare(
-                'INSERT INTO scan_logs (participant_id, ticket_code, guest_name, result, message, agent_name, scanned_at) VALUES (:pid, :tc, :gn, :r, :m, :a, :dt)'
-            );
-            $logStmt->execute([
-                ':pid' => $participant['id'],
-                ':tc' => $participant['ticket_code'],
-                ':gn' => $participant['full_name'],
-                ':r' => 'NON_PAYÉ',
-                ':m' => $msg,
-                ':a' => $agentName,
-                ':dt' => $now,
-            ]);
-            $pdo->commit();
-
-            jsonResponse([
-                'status' => 'UNPAID',
-                'label' => 'NON PAYÉ',
-                'message' => $msg,
-                'participant' => $participant,
-                'scannedAt' => $now,
-                'agentName' => $agentName,
-            ]);
-        }
-
-        if ($participant['checkin_status'] === 'SCANNÉ') {
+            $status = 'UNKNOWN';
+            $label = 'BILLET INVALIDE';
+            $message = 'Billet invalide ou introuvable.';
+            logScan($pdo, null, $ticketCode !== '' ? $ticketCode : 'QR inconnu', 'INCONNU', $message, $agentName, $now);
+        } elseif ($participant['checkin_status'] === 'SCANNÉ') {
+            $status = 'ALREADY_SCANNED';
+            $label = 'ALERTE DOUBLE SCAN';
             $prevAt = $participant['scanned_at'] ? date('d/m/Y à H:i:s', strtotime((string)$participant['scanned_at'])) : 'précédemment';
-            $prevBy = $participant['scanned_by'] ?: 'inconnu';
-            $msg = "Déjà scanné le {$prevAt} par {$prevBy}.";
-
-            $logStmt = $pdo->prepare(
-                'INSERT INTO scan_logs (participant_id, ticket_code, guest_name, result, message, agent_name, scanned_at) VALUES (:pid, :tc, :gn, :r, :m, :a, :dt)'
+            $message = "Déjà scanné le {$prevAt} par " . ($participant['scanned_by'] ?: 'inconnu') . '.';
+            logScan($pdo, $participant, '', 'DOUBLE_SCAN', $message, $agentName, $now);
+        } elseif ($participant['payment_status'] !== 'PAYÉ') {
+            $status = 'UNPAID';
+            $label = 'PAIEMENT EN ATTENTE';
+            $message = $isOrganizer ? 'Encaissez le paiement pour valider l’entrée.' : 'Orientez l’invité vers un organisateur.';
+            logScan($pdo, $participant, '', 'NON_PAYÉ', 'Paiement en attente : entrée refusée.', $agentName, $now);
+        } else {
+            $upd = $pdo->prepare(
+                "UPDATE participants SET checkin_status = 'SCANNÉ', scanned_at = :dt, scanned_by = :a WHERE id = :id"
             );
-            $logStmt->execute([
-                ':pid' => $participant['id'],
-                ':tc' => $participant['ticket_code'],
-                ':gn' => $participant['full_name'],
-                ':r' => 'DOUBLE_SCAN',
-                ':m' => $msg,
-                ':a' => $agentName,
-                ':dt' => $now,
-            ]);
-            $pdo->commit();
-
-            jsonResponse([
-                'status' => 'ALREADY_SCANNED',
-                'label' => 'ALERTE DOUBLE SCAN',
-                'message' => $msg,
-                'participant' => $participant,
-                'scannedAt' => $now,
-                'agentName' => $agentName,
-            ]);
+            $upd->execute([':dt' => $now, ':a' => $agentName, ':id' => $participant['id']]);
+            $participant['checkin_status'] = 'SCANNÉ';
+            $participant['scanned_at'] = $now;
+            $participant['scanned_by'] = $agentName;
+            $status = 'VALID';
+            $label = 'BILLET VALIDÉ';
+            $message = 'Bienvenue !';
+            logScan($pdo, $participant, '', 'VALIDÉ', "Billet {$participant['ticket_code']} validé" . ($participantId > 0 ? ' (saisie manuelle)' : ''), $agentName, $now);
         }
-
-        // Validation atomique
-        $upd = $pdo->prepare("
-            UPDATE participants
-            SET checkin_status = 'SCANNÉ', scanned_at = :dt, scanned_by = :agent
-            WHERE id = :id AND checkin_status = 'NON SCANNÉ'
-        ");
-        $upd->execute([
-            ':dt' => $now,
-            ':agent' => $agentName,
-            ':id' => $participant['id'],
-        ]);
-
-        if ($upd->rowCount() !== 1) {
-            $pdo->rollBack();
-            jsonResponse([
-                'status' => 'ALREADY_SCANNED',
-                'label' => 'ALERTE DOUBLE SCAN',
-                'message' => 'Ce billet vient tout juste d’être validé par un autre poste.',
-            ]);
-        }
-
-        $participant['checkin_status'] = 'SCANNÉ';
-        $participant['scanned_at'] = $now;
-        $participant['scanned_by'] = $agentName;
-
-        $msg = "Bienvenue {$participant['full_name']} — Billet {$participant['ticket_code']} validé";
-        $logStmt = $pdo->prepare(
-            'INSERT INTO scan_logs (participant_id, ticket_code, guest_name, result, message, agent_name, scanned_at) VALUES (:pid, :tc, :gn, :r, :m, :a, :dt)'
-        );
-        $logStmt->execute([
-            ':pid' => $participant['id'],
-            ':tc' => $participant['ticket_code'],
-            ':gn' => $participant['full_name'],
-            ':r' => 'VALIDÉ',
-            ':m' => $msg,
-            ':a' => $agentName,
-            ':dt' => $now,
-        ]);
-
         $pdo->commit();
 
         jsonResponse([
-            'status' => 'VALID',
-            'label' => 'BILLET VALIDÉ',
-            'message' => $msg,
-            'participant' => $participant,
-            'scannedAt' => $now,
-            'agentName' => $agentName,
+            'status' => $status,
+            'label' => $label,
+            'message' => $message,
+            'participant' => $participant ? participantView($participant, $isOrganizer) : null,
         ]);
     }
 
@@ -604,7 +697,7 @@ try {
         header('Content-Disposition: attachment; filename="gala31-participants.csv"');
         $out = fopen('php://output', 'w');
         fwrite($out, "\xEF\xBB\xBF"); // BOM UTF-8 pour Excel
-        fputcsv($out, ['ID Billet', 'Nom complet', 'Telephone', 'Email', 'Places', 'Table', 'Montant FCFA', 'Statut paiement', 'Mode paiement', 'Statut entree', 'Scanne le', 'Agent']);
+        fputcsv($out, ['ID Billet', 'Nom complet', 'Telephone', 'Email', 'Places', 'Table', 'Montant FCFA', 'Statut paiement', 'Mode paiement', 'Statut entree', 'Scanne le', 'Agent', 'Encaisse le', 'Encaisse par'], ';', '"', '');
 
         $rows = $pdo->query('SELECT * FROM participants ORDER BY full_name ASC')->fetchAll();
         foreach ($rows as $r) {
@@ -621,7 +714,9 @@ try {
                 csvSafeCell($r['checkin_status']),
                 csvSafeCell($r['scanned_at']),
                 csvSafeCell($r['scanned_by']),
-            ]);
+                csvSafeCell($r['paid_at']),
+                csvSafeCell($r['paid_by']),
+            ], ';', '"', '');
         }
         fclose($out);
         exit;
@@ -655,10 +750,10 @@ try {
             $stmt = $pdo->prepare("
                 INSERT INTO participants (
                     ticket_code, qr_token, full_name, phone, email, seats, table_name,
-                    amount_fcfa, payment_status, payment_method
+                    amount_fcfa, payment_status, payment_method, paid_at, paid_by
                 ) VALUES (
                     :code, :token, :name, :phone, :email, :seats, :tbl,
-                    :amount, :ps, :pm
+                    :amount, :ps, :pm, :paidat, :paidby
                 )
             ");
             $stmt->execute([
@@ -672,6 +767,8 @@ try {
                 ':amount' => $seats * TICKET_PRICE_FCFA,
                 ':ps' => $paymentStatus,
                 ':pm' => $paymentMethod,
+                ':paidat' => $paymentStatus === 'PAYÉ' ? date('Y-m-d H:i:s') : null,
+                ':paidby' => $paymentStatus === 'PAYÉ' ? $agentName : null,
             ]);
             $imported++;
         }

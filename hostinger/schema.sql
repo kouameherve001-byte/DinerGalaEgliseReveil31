@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS `participants` (
   `amount_fcfa` INT UNSIGNED NOT NULL DEFAULT 10000,
   `payment_status` ENUM('PAYÉ', 'EN ATTENTE') NOT NULL DEFAULT 'EN ATTENTE',
   `payment_method` ENUM('Espèces', 'Mobile Money', 'Virement') NOT NULL DEFAULT 'Espèces',
+  `paid_at` DATETIME DEFAULT NULL,
+  `paid_by` VARCHAR(60) DEFAULT NULL COMMENT 'Poste qui a encaissé',
   `checkin_status` ENUM('NON SCANNÉ', 'SCANNÉ') NOT NULL DEFAULT 'NON SCANNÉ',
   `scanned_at` DATETIME DEFAULT NULL,
   `scanned_by` VARCHAR(60) DEFAULT NULL,
@@ -63,10 +65,19 @@ CREATE TABLE IF NOT EXISTS `app_settings` (
 CREATE TABLE IF NOT EXISTS `auth_sessions` (
   `token_hash` CHAR(64) NOT NULL,
   `agent_name` VARCHAR(60) NOT NULL DEFAULT 'ENTREE-1',
+  `role` ENUM('organisateur', 'benevole') NOT NULL DEFAULT 'benevole',
   `expires_at` DATETIME NOT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`token_hash`),
   KEY `idx_expires_at` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 5. Essais de connexion (blocage après 5 PIN incorrects)
+CREATE TABLE IF NOT EXISTS `login_attempts` (
+  `ip_hash` CHAR(64) NOT NULL,
+  `attempts` TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  `last_at` DATETIME NOT NULL,
+  PRIMARY KEY (`ip_hash`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ============================================================================

@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Dîner Gala du 31 Décembre — Billetterie & Contrôle d'accès</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <link rel="stylesheet" href="styles.css?v=2" />
+  <script src="html5-qrcode.min.js?v=1"></script>
+  <script src="qrcode.min.js?v=1"></script>
   <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=IBM+Plex+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
     body { font-family: 'Plus Jakarta Sans', system-ui, sans-serif; background: #060B18; color: #F8F5EC; }
@@ -14,7 +14,7 @@
     .font-mono { font-family: 'IBM Plex Mono', monospace; font-variant-numeric: tabular-nums; }
     #print { display: none; }
     @media print {
-      #app, #modal, #toast { display: none !important; }
+      #app, #modal, #toast, #result { display: none !important; }
       body { background: #fff !important; color: #000 !important; padding: 0 !important; }
       #print { display: block; font-size: 11px; }
       #print h1 { font-size: 18px; font-weight: 700; }
@@ -28,6 +28,7 @@
 <body class="min-h-screen pb-24 md:pb-10">
   <div id="app" class="max-w-6xl mx-auto px-4 py-6"></div>
   <div id="modal" class="hidden fixed inset-0 z-40 bg-black/70 overflow-y-auto p-4" onclick="if (event.target === this) closeModal()"></div>
+  <div id="result" role="alertdialog" aria-modal="true" class="hidden fixed inset-0 z-30 overflow-y-auto"></div>
   <div id="toast" role="status" class="hidden fixed z-50 top-4 left-1/2 -translate-x-1/2 max-w-[90vw] px-4 py-3 rounded-lg bg-[#F8F5EC] text-[#060B18] text-sm font-semibold shadow-lg"></div>
   <div id="print"></div>
 
@@ -38,6 +39,7 @@
       token: null,
       configured: true,
       authenticated: false,
+      role: null,
       agentName: localStorage.getItem('gala_agent') || 'ENTREE-1',
       tab: 'dashboard',
       stats: null,
@@ -45,13 +47,14 @@
       search: '',
       filterPay: '',
       filterCheck: '',
-      scanResult: null,
       error: '',
       scanner: null,
       scanning: false,
       event: { eventName: 'Dîner Gala du 31 Décembre', eventVenue: '', eventDateLabel: '' }
     };
 
+    const isOrganizer = () => state.role === 'organisateur';
+    const METHODS = ['Espèces', 'Mobile Money', 'Virement'];
     const fcfa = n => new Intl.NumberFormat('fr-FR').format(Number(n || 0)) + ' FCFA';
     const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 
@@ -61,7 +64,7 @@
       const res = await fetch(API + action, { ...options, headers });
       const data = await res.json().catch(() => ({}));
       if (res.status === 401 && action !== 'auth/login' && action !== 'auth/status') {
-        state.token = null; state.authenticated = false; closeModal(); await stopCam(); render();
+        state.token = null; state.authenticated = false; closeModal(); closeResult(); await stopCam(); render();
       }
       if (!res.ok) throw new Error(data.error || 'Erreur réseau');
       return data;
@@ -131,7 +134,7 @@
     }
 
     async function refreshAll() {
-      await Promise.all([refreshStats(), refreshParticipants()]);
+      await Promise.all([refreshStats(), isOrganizer() ? refreshParticipants() : null]);
     }
 
     // Recherche sans tenir compte des accents ni des majuscules
@@ -196,7 +199,6 @@
       field('Places', String(p.seats), 360, 412);
       field('Table', p.table_name || 'Placement libre', 500, 412, null, 260);
       field('Montant total', fcfa(p.amount_fcfa), 72, 504, null, 260);
-      field('Paiement', p.payment_status, 360, 504, p.payment_status === 'PAYÉ' ? '#4ADE80' : '#FBBF24');
 
       const holder = document.createElement('div');
       new QRCode(holder, {
@@ -232,7 +234,7 @@
         <div class="min-h-[80vh] flex items-center justify-center">
           <div class="w-full max-w-md bg-[#0D1528] border border-[#D4AF37]/25 rounded-2xl p-8">
             <h1 class="font-display text-4xl text-[#D4AF37] font-semibold">Dîner Gala du 31</h1>
-            <p class="text-sm text-[#9BA8C2] mt-2">${state.configured ? 'Accès réservé aux bénévoles et à l’équipe d’accueil.' : 'Premier lancement : définissez votre code PIN bénévole.'}</p>
+            <p class="text-sm text-[#9BA8C2] mt-2">${state.configured ? 'Accès réservé à l’équipe d’accueil. Votre code PIN détermine vos accès.' : 'Premier lancement : définissez le code PIN organisateur (6 caractères minimum).'}</p>
             ${state.error ? `<p class="mt-4 text-sm text-red-400">${esc(state.error)}</p>` : ''}
             <form onsubmit="handleAuth(event)" class="mt-6 space-y-4">
               <div>
@@ -240,8 +242,8 @@
                 <input name="agent" value="${esc(state.agentName)}" required class="w-full px-3 py-2.5 rounded-lg bg-[#060B18] border border-white/15 text-sm text-white" />
               </div>
               <div>
-                <label class="block text-xs text-[#9BA8C2] mb-1">Code PIN (4 à 32 caractères)</label>
-                <input name="pin" type="password" required minlength="4" class="w-full px-3 py-2.5 rounded-lg bg-[#060B18] border border-white/15 text-sm text-white font-mono" />
+                <label class="block text-xs text-[#9BA8C2] mb-1">Code PIN</label>
+                <input name="pin" type="password" required autocomplete="off" class="w-full px-3 py-2.5 rounded-lg bg-[#060B18] border border-white/15 text-sm text-white font-mono" />
               </div>
               <button class="w-full py-3 rounded-lg bg-[#D4AF37] text-[#060B18] font-semibold text-sm hover:bg-[#E5C454]">
                 ${state.configured ? 'Ouvrir la billetterie' : 'Enregistrer le PIN et démarrer'}
@@ -264,6 +266,9 @@
         });
         state.token = res.token;
         state.agentName = res.agentName;
+        state.role = res.role;
+        state.tab = isOrganizer() ? 'dashboard' : 'scanner';
+        state.stats = null; state.participants = [];
         state.configured = true;
         state.authenticated = true;
         localStorage.setItem('gala_agent', agentName);
@@ -279,12 +284,22 @@
       const navBtn = (id, label) => `<button onclick="setTab('${id}')" class="px-3 py-2 text-sm whitespace-nowrap border-b-2 transition ${state.tab===id ? 'border-[#D4AF37] text-[#D4AF37] font-semibold' : 'border-transparent text-[#9BA8C2] hover:text-white'}">${label}</button>`;
 
       let body = '';
-      if (state.tab === 'dashboard') {
+      if (state.tab === 'dashboard' && !isOrganizer()) {
+        const card = (label, value) => `<div class="bg-[#0D1528] border border-white/10 rounded-xl p-5"><p class="text-xs text-[#9BA8C2]">${label}</p><p class="text-3xl font-mono mt-1">${Number(value)}</p></div>`;
+        body = `
+          <div class="grid grid-cols-2 gap-4 mt-6">${card('Billets entrés', s.checkedInTickets)}${card('Billets émis', s.totalTickets)}</div>
+          <div class="mt-6 bg-[#0D1528] border border-white/10 rounded-xl p-5">
+            <h2 class="text-lg font-semibold mb-3">Derniers scans</h2>
+            <div class="divide-y divide-white/10 text-sm">
+              ${(s.recentLogs || []).map(l => `<div class="py-2.5 flex justify-between gap-4"><span class="font-semibold">${esc(l.guest_name || 'Billet inconnu')}</span><span class="font-mono text-xs whitespace-nowrap text-[#9BA8C2]">${esc(l.result)} · ${esc(l.agent_name)}</span></div>`).join('') || '<p class="text-[#9BA8C2]">Aucun scan enregistré.</p>'}
+            </div>
+          </div>`;
+      } else if (state.tab === 'dashboard') {
         body = `
           <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mt-6">
             <div class="bg-[#0D1528] border border-white/10 rounded-xl p-5"><p class="text-xs text-[#9BA8C2]">Billets émis</p><p class="text-3xl font-mono mt-1">${s.totalTickets}</p><p class="text-xs text-[#9BA8C2] mt-1">${s.paidTickets} payés · ${s.pendingTickets} en attente</p></div>
             <div class="bg-[#0D1528] border border-white/10 rounded-xl p-5"><p class="text-xs text-[#9BA8C2]">Recettes encaissées</p><p class="text-2xl font-mono text-[#D4AF37] mt-1">${fcfa(s.totalRevenueFcfa)}</p></div>
-            <div class="bg-[#0D1528] border border-white/10 rounded-xl p-5"><p class="text-xs text-[#9BA8C2]">Invités entrés</p><p class="text-3xl font-mono mt-1">${s.checkedInTickets}</p></div>
+            <div class="bg-[#0D1528] border border-white/10 rounded-xl p-5"><p class="text-xs text-[#9BA8C2]">Billets entrés</p><p class="text-3xl font-mono mt-1">${s.checkedInTickets}</p></div>
             <div class="bg-[#0D1528] border border-white/10 rounded-xl p-5"><p class="text-xs text-[#9BA8C2]">Taux de présence</p><p class="text-3xl font-mono mt-1">${s.attendanceRate}%</p></div>
           </div>
           <div class="mt-6 bg-[#0D1528] border border-white/10 rounded-xl p-5">
@@ -310,6 +325,7 @@
           </form>
           <div class="mt-4 flex flex-wrap items-center gap-3">
             <button onclick="document.getElementById('csvFile').click()" class="px-4 py-2 rounded-lg border border-[#D4AF37]/50 text-[#D4AF37] text-sm">Importer une liste CSV</button>
+            <button onclick="exportCsv()" class="px-4 py-2 rounded-lg border border-white/20 text-sm">Exporter la liste (CSV)</button>
             <button onclick="downloadCsvTemplate()" class="px-4 py-2 rounded-lg border border-white/20 text-sm">Télécharger le modèle CSV</button>
             <input id="csvFile" type="file" accept=".csv,text/csv,text/plain" class="hidden" onchange="openImport(this)" />
           </div>
@@ -334,39 +350,51 @@
           <div class="mt-6 max-w-xl mx-auto space-y-4">
             <div id="reader" class="rounded-xl overflow-hidden bg-[#0D1528] border border-white/10"></div>
             <div class="flex gap-2">
-              <button onclick="startCam()" class="flex-1 py-3 rounded-lg bg-[#D4AF37] text-[#060B18] font-semibold text-sm">Activer caméra</button>
+              <button onclick="startCam()" class="flex-1 py-4 rounded-lg bg-[#D4AF37] text-[#060B18] font-semibold">Activer la caméra</button>
               <button onclick="stopCam()" class="px-4 py-3 rounded-lg border border-white/20 text-sm">Arrêter</button>
             </div>
-            <form onsubmit="handleManualScan(event)" class="flex gap-2">
-              <input id="manualCode" placeholder="ID billet ou téléphone" class="flex-1 px-3 py-2.5 rounded-lg bg-[#0D1528] border border-white/15 text-sm font-mono" />
-              <button class="px-4 py-2.5 rounded-lg bg-white/10 text-sm font-semibold">Vérifier</button>
+            <form onsubmit="handleLookup(event)" class="flex gap-2">
+              <input id="lookupInput" placeholder="Sans QR : nom, n° de billet ou téléphone" class="flex-1 min-w-0 px-3 py-2.5 rounded-lg bg-[#0D1528] border border-white/15 text-sm" />
+              <button class="px-4 py-2.5 rounded-lg bg-white/10 text-sm font-semibold">Chercher</button>
             </form>
-            ${state.scanResult ? `<div class="p-6 rounded-2xl text-center border ${state.scanResult.status==='VALID'?'bg-emerald-950/90 border-emerald-500 text-emerald-100':state.scanResult.status==='UNPAID'?'bg-amber-950/90 border-amber-500 text-amber-100':'bg-red-950/90 border-red-500 text-red-100'}"><p class="text-xs font-semibold tracking-wider">${esc(state.scanResult.label)}</p><p class="text-xl font-bold mt-2">${esc(state.scanResult.message)}</p>${state.scanResult.participant ? `<p class="mt-2 text-sm">${esc(state.scanResult.participant.full_name)} · <b>${Number(state.scanResult.participant.seats)} place(s)</b> · Table : ${esc(state.scanResult.participant.table_name || 'libre')}</p>` : ''}</div>` : ''}
+            <div id="lookupResults" class="space-y-3"></div>
           </div>`;
       } else {
+        const field = 'px-3 py-2.5 rounded-lg bg-[#060B18] border border-white/15 text-sm';
         body = `
           <div class="mt-6 max-w-xl bg-[#0D1528] border border-white/10 rounded-xl p-6 space-y-4">
-            <h2 class="text-lg font-semibold">Paramètres & Secours</h2>
-            <p class="text-sm text-[#9BA8C2]">Poste actif : <span class="font-mono text-white">${esc(state.agentName)}</span></p>
+            <h2 class="text-lg font-semibold">${isOrganizer() ? 'Paramètres & Secours' : 'Mon poste'}</h2>
+            <p class="text-sm text-[#9BA8C2]">Poste actif : <span class="font-mono text-white">${esc(state.agentName)}</span> · ${isOrganizer() ? 'Organisateur' : 'Bénévole'}</p>
             <div class="flex flex-wrap gap-3">
-              <button onclick="attempt(printList)" class="px-4 py-2.5 rounded-lg border border-[#D4AF37]/50 text-[#D4AF37] text-sm">Imprimer liste de secours</button>
+              ${isOrganizer() ? `<button onclick="attempt(printList)" class="px-4 py-2.5 rounded-lg border border-[#D4AF37]/50 text-[#D4AF37] text-sm">Imprimer liste de secours</button>
               <button onclick="resetScans()" class="px-4 py-2.5 rounded-lg border border-red-500/50 text-red-300 text-sm">Réinitialiser les scans</button>
-              <button onclick="eraseAll()" class="px-4 py-2.5 rounded-lg bg-red-700 text-white text-sm">Effacer les données de test</button>
+              <button onclick="eraseAll()" class="px-4 py-2.5 rounded-lg bg-red-700 text-white text-sm">Effacer les données de test</button>` : ''}
               <button onclick="logout()" class="px-4 py-2.5 rounded-lg border border-white/20 text-sm">Déconnexion</button>
             </div>
-          </div>`;
+          </div>
+          ${isOrganizer() ? `
+          <form onsubmit="handlePin(event)" class="mt-6 max-w-xl bg-[#0D1528] border border-white/10 rounded-xl p-6 space-y-3">
+            <h2 class="text-lg font-semibold">Codes PIN</h2>
+            <p id="pinStatus" class="text-sm text-[#9BA8C2]"></p>
+            <select name="role" aria-label="Code à définir" class="w-full ${field}"><option value="benevole">Définir le PIN bénévole</option><option value="organisateur">Changer le PIN organisateur</option></select>
+            <input name="new_pin" type="password" required minlength="6" maxlength="32" autocomplete="new-password" placeholder="Nouveau PIN (6 caractères minimum)" class="w-full ${field}" />
+            <input name="confirm_pin" type="password" required autocomplete="new-password" placeholder="Confirmer le nouveau PIN" class="w-full ${field}" />
+            <input name="current_pin" type="password" required autocomplete="off" placeholder="PIN organisateur actuel" class="w-full ${field}" />
+            <button class="w-full py-3 rounded-lg bg-[#D4AF37] text-[#060B18] font-semibold text-sm">Enregistrer le PIN</button>
+            <p class="text-xs text-[#9BA8C2]">Les autres postes qui utilisent ce code seront déconnectés.</p>
+          </form>` : ''}`;
       }
 
       root.innerHTML = `
         <header class="no-print flex items-center justify-between border-b border-white/10 pb-3">
           <span class="font-display text-2xl font-semibold text-[#D4AF37]">Gala du 31</span>
-          <nav class="hidden md:flex gap-6">${navBtn('dashboard','Tableau de bord')}${navBtn('tickets','Participants')}${navBtn('scanner','Scanner QR')}${navBtn('settings','Paramètres')}</nav>
+          <nav class="hidden md:flex gap-6">${navBtn('dashboard','Tableau de bord')}${isOrganizer() ? navBtn('tickets','Participants') : ''}${navBtn('scanner','Scanner QR')}${navBtn('settings','Paramètres')}</nav>
           <span class="text-xs font-mono text-[#9BA8C2]">${esc(state.agentName)}</span>
         </header>
         <main>${body}</main>
-        <nav class="no-print md:hidden fixed bottom-0 left-0 right-0 bg-[#0D1528]/95 border-t border-white/10 grid grid-cols-4 h-16 items-center text-xs">
+        <nav class="no-print md:hidden fixed bottom-0 left-0 right-0 bg-[#0D1528]/95 border-t border-white/10 grid ${isOrganizer() ? 'grid-cols-4' : 'grid-cols-3'} h-16 items-center text-xs">
           <button onclick="setTab('dashboard')" class="${state.tab==='dashboard'?'text-[#D4AF37]':'text-[#9BA8C2]'}">Accueil</button>
-          <button onclick="setTab('tickets')" class="${state.tab==='tickets'?'text-[#D4AF37]':'text-[#9BA8C2]'}">Billets</button>
+          ${isOrganizer() ? `<button onclick="setTab('tickets')" class="${state.tab==='tickets'?'text-[#D4AF37]':'text-[#9BA8C2]'}">Billets</button>` : ''}
           <button onclick="setTab('scanner')" class="${state.tab==='scanner'?'text-[#D4AF37]':'text-[#9BA8C2]'}">Scanner</button>
           <button onclick="setTab('settings')" class="${state.tab==='settings'?'text-[#D4AF37]':'text-[#9BA8C2]'}">Outils</button>
         </nav>`;
@@ -375,10 +403,11 @@
 
     window.setTab = async (t) => {
       await stopCam();
-      state.tab = t; state.scanResult = null;
+      state.tab = t;
       render();
       if (t === 'dashboard') await refreshStats();
       if (t === 'tickets') await attempt(refreshParticipants);
+      if (t === 'settings' && isOrganizer()) await attempt(refreshPinStatus);
     };
     window.handleAuth = handleAuth;
     window.closeModal = closeModal;
@@ -429,21 +458,41 @@
       } catch (e) { if (e.name !== 'AbortError') toast('Partage impossible. Téléchargez l’image.'); }
     };
 
+    // Liste des modes + actions d'encaissement, partagée par l'onglet Participants et le scanner
+    const methodSelect = (current) => `<select id="payMethod" aria-label="Mode de paiement" class="w-full px-3 py-3 rounded-lg bg-[#060B18] text-white border border-white/20 text-sm">${METHODS.map(m => `<option ${m === current ? 'selected' : ''}>${m}</option>`).join('')}</select>`;
+    const collectButtons = (p) => `${methodSelect(p.payment_method)}
+        <button onclick="collect(${Number(p.id)}, true)" class="w-full py-4 rounded-lg bg-[#D4AF37] text-[#060B18] font-semibold">Encaisser ${fcfa(p.amount_fcfa)} et valider l’entrée</button>
+        <button onclick="collect(${Number(p.id)}, false)" class="w-full py-3 rounded-lg border border-white/30 text-sm">Encaisser seulement (n’entre pas maintenant)</button>`;
+
     window.openPayment = (id) => {
       const p = findParticipant(id);
-      const choice = (label, status, method, cls) => `<button onclick="savePayment(${id}, '${status}', '${method}')" class="w-full py-3 rounded-lg text-sm ${cls}">${label}</button>`;
-      const gold = 'bg-[#D4AF37] text-[#060B18] font-semibold';
+      const paid = p.payment_status === 'PAYÉ';
       openModal(`
         <h2 class="text-lg font-semibold">Paiement — ${esc(p.full_name)}</h2>
-        <p class="text-sm text-[#9BA8C2]">${esc(p.ticket_code)} · ${fcfa(p.amount_fcfa)} · Statut actuel : ${esc(p.payment_status)}</p>
-        ${choice('Payé en espèces', 'PAYÉ', 'Espèces', gold)}
-        ${choice('Payé par Mobile Money', 'PAYÉ', 'Mobile Money', gold)}
-        ${choice('Payé par virement', 'PAYÉ', 'Virement', gold)}
-        ${p.payment_status === 'PAYÉ' ? choice('Remettre en attente', 'EN ATTENTE', p.payment_method, 'border border-amber-500/50 text-amber-300') : ''}`);
+        <p class="text-sm text-[#9BA8C2]">${esc(p.ticket_code)} · ${Number(p.seats)} place(s) · ${fcfa(p.amount_fcfa)}</p>
+        ${paid ? `
+          <p class="text-sm text-emerald-300">Payé${p.paid_at ? ' le ' + esc(p.paid_at) : ''}${p.paid_by ? ' · encaissé par ' + esc(p.paid_by) : ''}</p>
+          ${methodSelect(p.payment_method)}
+          <button onclick="correctPayment(${id}, false)" class="w-full py-3 rounded-lg bg-[#D4AF37] text-[#060B18] font-semibold text-sm">Corriger le mode de paiement</button>
+          <button onclick="correctPayment(${id}, true)" class="w-full py-3 rounded-lg border border-amber-500/50 text-amber-300 text-sm">Remettre en attente</button>`
+        : collectButtons(p)}`);
     };
-    window.savePayment = (id, status, method) => attempt(async () => {
-      // table_name doit être renvoyé : l'API l'efface s'il manque
-      await apiFetch('participants/update', { method: 'POST', body: JSON.stringify({ id, payment_status: status, payment_method: method, table_name: findParticipant(id).table_name || '' }) });
+
+    let collecting = false; // évite un double encaissement sur double clic
+    window.collect = async (id, admit) => {
+      if (collecting) return;
+      collecting = true;
+      await attempt(async () => {
+        const res = await apiFetch('participants/collect', { method: 'POST', body: JSON.stringify({ id, admit, payment_method: document.getElementById('payMethod').value }) });
+        closeModal();
+        showResult(res);
+        if (state.tab === 'tickets') await refreshParticipants();
+      });
+      collecting = false;
+    };
+    window.correctPayment = (id, pending) => attempt(async () => {
+      if (pending && !confirm('Annuler ce paiement et remettre le billet en attente ?')) return;
+      await apiFetch('participants/update', { method: 'POST', body: JSON.stringify(pending ? { id, payment_status: 'EN ATTENTE' } : { id, payment_method: document.getElementById('payMethod').value }) });
       closeModal();
       toast('Paiement mis à jour.');
       await refreshParticipants();
@@ -576,37 +625,137 @@
       setTimeout(() => URL.revokeObjectURL(url), 10000);
     };
 
-    async function submitScan(code) {
-      const res = await apiFetch('scan', { method: 'POST', body: JSON.stringify({ code, agentName: state.agentName }) });
-      state.scanResult = res;
-      playTone(res.status);
-      render();
+    window.exportCsv = () => attempt(async () => {
+      const res = await fetch(API + 'participants/export', { headers: { Authorization: 'Bearer ' + state.token } });
+      if (!res.ok) throw new Error('Export impossible. Reconnectez-vous puis réessayez.');
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement('a');
+      const d = new Date(), pad = n => String(n).padStart(2, '0');
+      a.href = url; a.download = `gala31-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${pad(d.getHours())}h${pad(d.getMinutes())}.csv`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      toast('Liste exportée. Ce fichier contient des téléphones : gardez-le en lieu sûr.');
+    });
+
+    async function refreshPinStatus() {
+      const { volunteerConfigured } = await apiFetch('auth/pins');
+      const el = document.getElementById('pinStatus');
+      if (el) el.textContent = volunteerConfigured ? 'PIN bénévole : actif.' : 'PIN bénévole : pas encore créé. Les bénévoles ne peuvent pas se connecter.';
     }
-    window.handleManualScan = (e) => {
+    window.handlePin = (e) => {
       e.preventDefault();
-      const code = document.getElementById('manualCode').value.trim();
-      if (!code) return;
-      return attempt(async () => { await stopCam(); await submitScan(code); });
+      const form = e.target, data = Object.fromEntries(new FormData(form));
+      return attempt(async () => {
+        if (data.new_pin !== data.confirm_pin) throw new Error('Les deux saisies du nouveau PIN sont différentes.');
+        await apiFetch('auth/pins', { method: 'POST', body: JSON.stringify({ role: data.role, new_pin: data.new_pin, current_pin: data.current_pin }) });
+        form.reset();
+        toast('Code PIN enregistré.');
+        await refreshPinStatus();
+      });
     };
+
+    // ---- Résultat en plein écran : la caméra reste ouverte derrière, en pause ----
+    function showResult(r) {
+      const good = r.status === 'VALID' || r.status === 'PAID', unpaid = r.status === 'UNPAID';
+      const p = r.participant, el = document.getElementById('result');
+      el.className = 'fixed inset-0 z-30 overflow-y-auto text-white ' + (good ? 'bg-emerald-900' : unpaid ? 'bg-amber-900' : 'bg-red-900');
+      el.innerHTML = `
+        <div class="min-h-full max-w-md mx-auto p-6 flex flex-col justify-center gap-4 text-center">
+          <p class="text-7xl font-bold" aria-hidden="true">${good ? '✓' : unpaid ? '!' : '✕'}</p>
+          <p class="text-2xl font-bold">${esc(r.label)}</p>
+          ${p ? `<p class="text-3xl font-semibold">${esc(p.full_name)}</p>
+          <p class="text-xl"><b>${Number(p.seats)} place(s)</b> · ${esc(p.table_name || 'Table libre')}</p>
+          <p class="text-sm font-mono">${esc(p.ticket_code)}</p>` : ''}
+          <p class="text-lg">${esc(r.message)}</p>
+          ${unpaid && isOrganizer() ? collectButtons(p) : ''}
+          ${state.tab === 'scanner' ? '<button onclick="scanNext()" class="w-full py-5 rounded-xl bg-white text-[#060B18] text-lg font-bold">Scanner le suivant</button>' : ''}
+          <button onclick="closeResult(); stopCam()" class="w-full py-3 rounded-xl border border-white/40 text-sm">Fermer</button>
+        </div>`;
+      playTone(good ? 'VALID' : r.status);
+      document.getElementById('lookupResults')?.replaceChildren(); // ces lignes ne sont plus à jour
+    }
+    function closeResult() {
+      const el = document.getElementById('result');
+      el.className = 'hidden';
+      el.innerHTML = '';
+    }
+    window.closeResult = closeResult;
+    window.scanNext = async () => {
+      closeResult();
+      document.getElementById('lookupInput').value = '';
+      document.getElementById('lookupResults').innerHTML = '';
+      if (state.scanning) resumeScan(); else await startCam();
+    };
+
+    let scanBusy = false, lastText = '', lastSeenAt = 0;
+    function resumeScan() {
+      // Le téléphone de l'invité est souvent encore devant la caméra : ne pas relire aussitôt le même billet
+      lastSeenAt = Date.now();
+      scanBusy = false;
+      try { state.scanner.resume(); } catch {}
+    }
+    async function submitScan(payload) {
+      showResult(await apiFetch('scan', { method: 'POST', body: JSON.stringify(payload) }));
+    }
+    async function onQr(text) {
+      if (scanBusy || (text === lastText && Date.now() - lastSeenAt < 4000)) return;
+      scanBusy = true;
+      lastText = text;
+      try { state.scanner.pause(true); } catch {}
+      try { await submitScan({ code: text }); }
+      catch (e) {
+        toast((e.message || 'Erreur réseau') + ' — rescannez le billet.');
+        lastText = '';
+        if (state.scanning) resumeScan();
+      }
+    }
     window.startCam = async () => {
       if (state.scanning) return;
-      if (!window.Html5Qrcode) return toast('Lecteur QR non chargé. Vérifiez la connexion Internet.');
-      state.scanResult = null;
-      render();
+      if (!window.Html5Qrcode) return toast('Lecteur QR non chargé. Actualisez la page.');
+      document.getElementById('lookupResults').innerHTML = '';
       state.scanner = new Html5Qrcode('reader');
       state.scanning = true;
-      let handled = false; // une seule validation par lecture, même si la caméra voit le code deux fois
+      scanBusy = false;
       try {
-        await state.scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: 220 }, (text) => {
-          if (handled) return;
-          handled = true;
-          attempt(async () => { await stopCam(); await submitScan(text); });
-        }, () => {});
+        await state.scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: 220 }, onQr, () => {});
       } catch {
         state.scanning = false;
-        toast('Caméra inaccessible. Autorisez-la dans le navigateur ou utilisez la saisie manuelle.');
+        toast('Caméra inaccessible. Autorisez-la dans le navigateur ou utilisez la recherche.');
       }
     };
+
+    // Recherche sans QR : on montre le nom d'abord, l'entrée n'est validée qu'après confirmation
+    let found = [];
+    window.handleLookup = (e) => {
+      e.preventDefault();
+      const q = document.getElementById('lookupInput').value.trim();
+      return attempt(async () => {
+        await stopCam();
+        found = (await apiFetch('participants/lookup', { method: 'POST', body: JSON.stringify({ q }) })).participants;
+        document.getElementById('lookupResults').innerHTML = found.map(p => {
+          const id = Number(p.id);
+          const action = p.checkin_status === 'SCANNÉ'
+            ? `<p class="text-sm text-red-300">Déjà entré(e) — ${esc(p.scanned_at || '')} · ${esc(p.scanned_by || '')}</p>`
+            : p.payment_status === 'PAYÉ'
+              ? `<button onclick="confirmEntry(${id}, this)" class="w-full py-3 rounded-lg bg-emerald-700 text-white font-semibold">Confirmer l’entrée</button>`
+              : isOrganizer()
+                ? `<button onclick="collectFound(${id})" class="w-full py-3 rounded-lg bg-[#D4AF37] text-[#060B18] font-semibold">Encaisser ${fcfa(p.amount_fcfa)}…</button>`
+                : '<p class="text-sm text-amber-300 font-semibold">Paiement en attente : orientez l’invité vers un organisateur.</p>';
+          return `<div class="bg-[#0D1528] border border-white/10 rounded-xl p-4 space-y-3">
+            <div><p class="text-lg font-semibold">${esc(p.full_name)}</p><p class="text-sm text-[#9BA8C2]">${esc(p.ticket_code)} · ${Number(p.seats)} place(s) · ${esc(p.table_name || 'Table libre')}</p></div>
+            ${action}</div>`;
+        }).join('') || '<p class="text-center text-[#9BA8C2]">Aucun invité trouvé.</p>';
+      });
+    };
+    window.confirmEntry = (id, button) => attempt(async () => {
+      button.disabled = true;
+      try { await submitScan({ participant_id: id }); } finally { button.disabled = false; }
+    });
+    window.collectFound = (id) => {
+      const p = found.find(x => Number(x.id) === id);
+      openModal(`<h2 class="text-lg font-semibold">${esc(p.full_name)}</h2><p class="text-sm text-[#9BA8C2]">${esc(p.ticket_code)} · ${Number(p.seats)} place(s)</p>${collectButtons(p)}`);
+    };
+
     async function stopCam() {
       if (state.scanner && state.scanning) { try { await state.scanner.stop(); } catch {} state.scanning = false; }
     }
@@ -628,7 +777,9 @@
     });
     window.logout = async () => {
       await attempt(() => apiFetch('auth/logout', { method: 'POST' }));
-      state.token = null; state.authenticated = false; render();
+      await stopCam();
+      state.token = null; state.authenticated = false; state.role = null; state.stats = null; state.participants = []; found = [];
+      render();
     };
 
     init();
