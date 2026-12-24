@@ -288,8 +288,11 @@ try {
         $params = [];
 
         if ($search !== '') {
-            $where[] = '(full_name LIKE :s OR phone LIKE :s OR ticket_code LIKE :s OR table_name LIKE :s)';
-            $params[':s'] = '%' . $search . '%';
+            $where[] = '(full_name LIKE :s1 OR phone LIKE :s2 OR ticket_code LIKE :s3 OR table_name LIKE :s4)';
+            // PDO sans émulation : un paramètre nommé ne peut servir qu'une fois par requête
+            foreach ([':s1', ':s2', ':s3', ':s4'] as $key) {
+                $params[$key] = '%' . $search . '%';
+            }
         }
         if (in_array($payment, ['PAYÉ', 'EN ATTENTE'], true)) {
             $where[] = 'payment_status = :p';
@@ -444,17 +447,19 @@ try {
             );
             $stmt->execute([':c' => $ticketCode, ':t' => $token]);
         } else {
-            $digitsOnly = preg_replace('/\D+/', '', $rawCode) ?? '';
+            // Recherche par téléphone seulement si la saisie ne contient aucune lettre (sinon c'est un ID billet)
+            $digitsOnly = preg_match('/\p{L}/u', $rawCode) ? '' : (preg_replace('/\D+/', '', $rawCode) ?? '');
             $stmt = $pdo->prepare("
                 SELECT * FROM participants
-                WHERE ticket_code = :q
-                   OR qr_token = :q
+                WHERE ticket_code = :q1
+                   OR qr_token = :q2
                    OR (CHAR_LENGTH(:d) >= 6 AND REPLACE(REPLACE(phone, ' ', ''), '+', '') LIKE :dl)
                 LIMIT 1
                 FOR UPDATE
             ");
             $stmt->execute([
-                ':q' => $rawCode,
+                ':q1' => $rawCode,
+                ':q2' => $rawCode,
                 ':d' => $digitsOnly,
                 ':dl' => '%' . $digitsOnly,
             ]);
@@ -642,7 +647,7 @@ try {
                 continue;
             }
             $seats = max(1, min(20, (int)($row['seats'] ?? 1)));
-            $statusRaw = strtoupper(trim((string)($row['payment_status'] ?? 'EN ATTENTE')));
+            $statusRaw = mb_strtoupper(trim((string)($row['payment_status'] ?? 'EN ATTENTE')));
             $paymentStatus = ($statusRaw === 'PAYÉ' || $statusRaw === 'PAYE' || $statusRaw === 'PAID') ? 'PAYÉ' : 'EN ATTENTE';
             $methodRaw = trim((string)($row['payment_method'] ?? 'Espèces'));
             $paymentMethod = in_array($methodRaw, ['Espèces', 'Mobile Money', 'Virement'], true) ? $methodRaw : 'Espèces';
@@ -661,9 +666,9 @@ try {
                 ':token' => bin2hex(random_bytes(8)),
                 ':name' => mb_substr($name, 0, 160),
                 ':phone' => mb_substr($phone, 0, 40),
-                ':email' => trim((string)($row['email'] ?? '')) ?: null,
+                ':email' => mb_substr(trim((string)($row['email'] ?? '')), 0, 160) ?: null,
                 ':seats' => $seats,
-                ':tbl' => trim((string)($row['table_name'] ?? '')) ?: null,
+                ':tbl' => mb_substr(trim((string)($row['table_name'] ?? '')), 0, 60) ?: null,
                 ':amount' => $seats * TICKET_PRICE_FCFA,
                 ':ps' => $paymentStatus,
                 ':pm' => $paymentMethod,

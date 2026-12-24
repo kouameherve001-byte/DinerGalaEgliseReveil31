@@ -12,11 +12,24 @@
     body { font-family: 'Plus Jakarta Sans', system-ui, sans-serif; background: #060B18; color: #F8F5EC; }
     .font-display { font-family: 'Cormorant Garamond', Georgia, serif; }
     .font-mono { font-family: 'IBM Plex Mono', monospace; font-variant-numeric: tabular-nums; }
-    @media print { .no-print { display: none !important; } body { background: #fff !important; color: #000 !important; } }
+    #print { display: none; }
+    @media print {
+      #app, #modal, #toast { display: none !important; }
+      body { background: #fff !important; color: #000 !important; padding: 0 !important; }
+      #print { display: block; font-size: 11px; }
+      #print h1 { font-size: 18px; font-weight: 700; }
+      #print table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+      #print th, #print td { border: 1px solid #999; padding: 5px; text-align: left; }
+      #print thead { display: table-header-group; }
+      #print tr { break-inside: avoid; }
+    }
   </style>
 </head>
 <body class="min-h-screen pb-24 md:pb-10">
   <div id="app" class="max-w-6xl mx-auto px-4 py-6"></div>
+  <div id="modal" class="hidden fixed inset-0 z-40 bg-black/70 overflow-y-auto p-4" onclick="if (event.target === this) closeModal()"></div>
+  <div id="toast" role="status" class="hidden fixed z-50 top-4 left-1/2 -translate-x-1/2 max-w-[90vw] px-4 py-3 rounded-lg bg-[#F8F5EC] text-[#060B18] text-sm font-semibold shadow-lg"></div>
+  <div id="print"></div>
 
   <script>
     // Frontend autonome compatible hébergement mutualisé Hostinger (sans build Node.js)
@@ -35,7 +48,8 @@
       scanResult: null,
       error: '',
       scanner: null,
-      scanning: false
+      scanning: false,
+      event: { eventName: 'Dîner Gala du 31 Décembre', eventVenue: '', eventDateLabel: '' }
     };
 
     const fcfa = n => new Intl.NumberFormat('fr-FR').format(Number(n || 0)) + ' FCFA';
@@ -47,10 +61,35 @@
       const res = await fetch(API + action, { ...options, headers });
       const data = await res.json().catch(() => ({}));
       if (res.status === 401 && action !== 'auth/login' && action !== 'auth/status') {
-        state.token = null; state.authenticated = false; render();
+        state.token = null; state.authenticated = false; closeModal(); await stopCam(); render();
       }
       if (!res.ok) throw new Error(data.error || 'Erreur réseau');
       return data;
+    }
+
+    let toastTimer;
+    function toast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.add('hidden'), 4000);
+    }
+
+    // Exécute une action et affiche l'erreur éventuelle au lieu de l'ignorer
+    async function attempt(fn) {
+      try { return await fn(); } catch (e) { toast(e.message || 'Une erreur est survenue.'); }
+    }
+
+    function openModal(html) {
+      const el = document.getElementById('modal');
+      el.innerHTML = `<div class="mx-auto my-6 max-w-2xl bg-[#0D1528] border border-[#D4AF37]/25 rounded-2xl p-5 space-y-4">${html}<button onclick="closeModal()" class="w-full py-2.5 rounded-lg border border-white/20 text-sm">Fermer</button></div>`;
+      el.classList.remove('hidden');
+    }
+    function closeModal() {
+      const el = document.getElementById('modal');
+      el.classList.add('hidden');
+      el.innerHTML = '';
     }
 
     function playTone(type) {
@@ -72,6 +111,7 @@
         const status = await apiFetch('auth/status');
         state.configured = status.configured;
         state.authenticated = status.authenticated;
+        state.event = status;
         if (state.authenticated) await refreshAll();
       } catch (e) { state.error = e.message; }
       render();
@@ -79,18 +119,112 @@
     }
 
     async function refreshStats() {
-      try { state.stats = await apiFetch('stats'); render(); } catch {}
+      try { state.stats = await apiFetch('stats'); } catch { return; }
+      // Ne redessine que le tableau de bord : ailleurs, cela couperait la caméra ou une saisie en cours
+      if (state.tab === 'dashboard') render();
     }
 
     async function refreshParticipants() {
-      const q = new URLSearchParams({ search: state.search, payment: state.filterPay, checkin: state.filterCheck });
-      const data = await apiFetch('participants&' + q.toString());
+      const data = await apiFetch('participants');
       state.participants = data.participants || [];
-      render();
+      renderRows();
     }
 
     async function refreshAll() {
       await Promise.all([refreshStats(), refreshParticipants()]);
+    }
+
+    // Recherche sans tenir compte des accents ni des majuscules
+    const norm = s => String(s ?? '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+    // Met à jour uniquement les lignes du tableau, pour garder le curseur dans la recherche
+    function renderRows() {
+      const tbody = document.getElementById('rows');
+      if (!tbody) return;
+      const q = norm(state.search.trim());
+      const list = state.participants.filter(p =>
+        (!state.filterPay || p.payment_status === state.filterPay) &&
+        (!state.filterCheck || p.checkin_status === state.filterCheck) &&
+        (!q || norm([p.full_name, p.phone, p.ticket_code, p.table_name].join(' ')).includes(q)));
+      const btn = 'px-3 py-2 rounded-lg border text-xs whitespace-nowrap';
+      tbody.innerHTML = list.map(p => {
+        const id = Number(p.id);
+        const paid = p.payment_status === 'PAYÉ';
+        return `<tr>
+          <td class="p-3 font-mono text-xs whitespace-nowrap">${esc(p.ticket_code)}</td>
+          <td class="p-3">${esc(p.full_name)}<div class="text-xs text-[#9BA8C2]">${esc(p.phone)}${p.table_name ? ' · ' + esc(p.table_name) : ''}</div></td>
+          <td class="p-3 font-mono whitespace-nowrap">${Number(p.seats)} (${fcfa(p.amount_fcfa)})</td>
+          <td class="p-3 whitespace-nowrap ${paid ? 'text-emerald-300' : 'text-amber-300'}">${esc(p.payment_status)}${paid ? `<div class="text-xs text-[#9BA8C2]">${esc(p.payment_method)}</div>` : ''}</td>
+          <td class="p-3 whitespace-nowrap">${esc(p.checkin_status)}</td>
+          <td class="p-3"><div class="flex gap-2">
+            <button onclick="openTicket(${id})" class="${btn} border-[#D4AF37]/50 text-[#D4AF37]">Billet QR</button>
+            <button onclick="openPayment(${id})" class="${btn} border-white/20">Paiement</button>
+            <button onclick="removeParticipant(${id})" class="${btn} border-red-500/50 text-red-300">Supprimer</button>
+          </div></td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="6" class="p-6 text-center text-[#9BA8C2]">Aucun participant.</td></tr>';
+      document.getElementById('rowCount').textContent = list.length + ' / ' + state.participants.length + ' billet(s)';
+    }
+
+    const findParticipant = id => state.participants.find(p => Number(p.id) === id);
+
+    // Dessine le billet (même contenu de QR que la version principale)
+    async function drawTicket(p) {
+      if (!window.QRCode) throw new Error('Générateur de QR code non chargé. Vérifiez la connexion Internet.');
+      await document.fonts.ready;
+      const W = 1200, H = 620, split = 790;
+      const canvas = document.createElement('canvas');
+      canvas.width = W; canvas.height = H;
+      const c = canvas.getContext('2d');
+      const text = (value, x, y, font, color, max) => { c.font = font; c.fillStyle = color; c.fillText(value, x, y, max); };
+      const sans = '"Plus Jakarta Sans", system-ui, sans-serif', mono = '"IBM Plex Mono", monospace';
+
+      c.fillStyle = '#0A1226'; c.fillRect(0, 0, W, H);
+      c.strokeStyle = '#D4AF37'; c.lineWidth = 2; c.strokeRect(24, 24, W - 48, H - 48);
+      c.setLineDash([8, 8]); c.beginPath(); c.moveTo(split, 46); c.lineTo(split, H - 46); c.stroke(); c.setLineDash([]);
+
+      text('BILLET OFFICIEL · INVITATION PERSONNELLE', 72, 96, '600 18px ' + sans, '#D4AF37');
+      text(state.event.eventName, 72, 164, '700 54px "Cormorant Garamond", Georgia, serif', '#F8F5EC', 670);
+      text(state.event.eventDateLabel + '  ·  ' + state.event.eventVenue, 72, 206, '400 22px ' + sans, '#9BA8C2', 670);
+      text('Invité(e)', 72, 286, '500 16px ' + sans, '#9BA8C2');
+      text(p.full_name, 72, 336, '700 40px ' + sans, '#FFFFFF', 670);
+      const field = (label, value, x, y, color, max) => {
+        text(label, x, y, '500 15px ' + sans, '#9BA8C2');
+        text(value, x, y + 34, '600 24px ' + mono, color || '#F8F5EC', max);
+      };
+      field('Identifiant billet', p.ticket_code, 72, 412, '#D4AF37', 260);
+      field('Places', String(p.seats), 360, 412);
+      field('Table', p.table_name || 'Placement libre', 500, 412, null, 260);
+      field('Montant total', fcfa(p.amount_fcfa), 72, 504, null, 260);
+      field('Paiement', p.payment_status, 360, 504, p.payment_status === 'PAYÉ' ? '#4ADE80' : '#FBBF24');
+
+      const holder = document.createElement('div');
+      new QRCode(holder, {
+        text: JSON.stringify({ id: p.ticket_code, token: p.qr_token }),
+        width: 276, height: 276, colorDark: '#060B18', colorLight: '#FFFFFF', correctLevel: QRCode.CorrectLevel.M
+      });
+      const cx = split + (W - split) / 2;
+      c.fillStyle = '#FFFFFF'; c.fillRect(cx - 162, 104, 324, 324);
+      c.drawImage(holder.querySelector('canvas'), cx - 138, 128, 276, 276);
+      c.textAlign = 'center';
+      text(p.ticket_code, cx, 474, '600 22px ' + mono, '#D4AF37');
+      text('Présentez ce QR code à l’accueil', cx, 510, '400 16px ' + sans, '#9BA8C2');
+      text('Billet à usage unique', cx, 536, '400 16px ' + sans, '#9BA8C2');
+      return canvas;
+    }
+
+    async function printList() {
+      await refreshParticipants();
+      const sorted = [...state.participants].sort((a, b) => a.full_name.localeCompare(b.full_name, 'fr'));
+      const seats = sorted.reduce((n, p) => n + Number(p.seats), 0);
+      document.getElementById('print').innerHTML = `
+        <h1>${esc(state.event.eventName)} — Liste d’émargement de secours</h1>
+        <p>${esc(state.event.eventDateLabel)} · ${esc(state.event.eventVenue)} · ${sorted.length} billets (${seats} places) · Imprimée le ${new Date().toLocaleString('fr-FR')}</p>
+        <table>
+          <thead><tr><th>Nom complet</th><th>ID billet</th><th>Téléphone</th><th>Places</th><th>Table</th><th>Paiement</th><th>Émargement / Heure</th></tr></thead>
+          <tbody>${sorted.map(p => `<tr><td><b>${esc(p.full_name)}</b></td><td>${esc(p.ticket_code)}</td><td>${esc(p.phone)}</td><td>${Number(p.seats)}</td><td>${esc(p.table_name || 'Libre')}</td><td>${p.payment_status === 'PAYÉ' ? 'PAYÉ' : 'À RÉGLER : ' + fcfa(p.amount_fcfa)}</td><td>${p.checkin_status === 'SCANNÉ' ? '✓ Entré(e) ' + esc(p.scanned_at || '') : '☐ ______________'}</td></tr>`).join('')}</tbody>
+        </table>`;
+      window.print();
     }
 
     function renderAuth() {
@@ -133,6 +267,7 @@
         state.configured = true;
         state.authenticated = true;
         localStorage.setItem('gala_agent', agentName);
+        render();
         await refreshAll();
       } catch (err) { state.error = err.message; render(); }
     }
@@ -164,19 +299,34 @@
           </div>`;
       } else if (state.tab === 'tickets') {
         body = `
-          <form onsubmit="handleAdd(event)" class="mt-6 bg-[#0D1528] border border-white/10 rounded-xl p-5 grid grid-cols-1 md:grid-cols-6 gap-3">
-            <input name="full_name" required placeholder="Nom complet" class="md:col-span-2 px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm" />
+          <form onsubmit="handleAdd(event)" class="mt-6 bg-[#0D1528] border border-white/10 rounded-xl p-5 grid grid-cols-1 md:grid-cols-4 gap-3">
+            <input name="full_name" required placeholder="Nom complet" class="px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm" />
             <input name="phone" required placeholder="Téléphone" class="px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm" />
-            <input name="seats" type="number" min="1" max="20" value="1" class="px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm" />
-            <select name="payment_status" class="px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm"><option value="PAYÉ">PAYÉ</option><option value="EN ATTENTE">EN ATTENTE</option></select>
+            <input name="seats" type="number" min="1" max="20" value="1" aria-label="Nombre de places" title="Nombre de places" class="px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm" />
+            <input name="table_name" placeholder="Table (facultatif)" class="px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm" />
+            <select name="payment_method" aria-label="Mode de paiement" class="px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm"><option>Espèces</option><option>Mobile Money</option><option>Virement</option></select>
+            <select name="payment_status" aria-label="Statut du paiement" class="px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm"><option value="PAYÉ">PAYÉ</option><option value="EN ATTENTE">EN ATTENTE</option></select>
             <button class="px-4 py-2 rounded-lg bg-[#D4AF37] text-[#060B18] font-semibold text-sm">Ajouter</button>
           </form>
+          <div class="mt-4 flex flex-wrap items-center gap-3">
+            <button onclick="document.getElementById('csvFile').click()" class="px-4 py-2 rounded-lg border border-[#D4AF37]/50 text-[#D4AF37] text-sm">Importer une liste CSV</button>
+            <button onclick="downloadCsvTemplate()" class="px-4 py-2 rounded-lg border border-white/20 text-sm">Télécharger le modèle CSV</button>
+            <input id="csvFile" type="file" accept=".csv,text/csv,text/plain" class="hidden" onchange="openImport(this)" />
+          </div>
+          <div class="mt-4 flex flex-col md:flex-row md:items-center gap-3">
+            <input value="${esc(state.search)}" oninput="setFilter('search', this.value)" placeholder="Rechercher un nom, téléphone, billet ou table" class="flex-1 px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm" />
+            <select onchange="setFilter('filterPay', this.value)" aria-label="Filtrer par paiement" class="px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm">
+              ${[['', 'Tous les paiements'], ['PAYÉ', 'Payés'], ['EN ATTENTE', 'En attente']].map(([v, l]) => `<option value="${v}" ${state.filterPay === v ? 'selected' : ''}>${l}</option>`).join('')}
+            </select>
+            <select onchange="setFilter('filterCheck', this.value)" aria-label="Filtrer par entrée" class="px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm">
+              ${[['', 'Toutes les entrées'], ['SCANNÉ', 'Déjà entrés'], ['NON SCANNÉ', 'Pas encore entrés']].map(([v, l]) => `<option value="${v}" ${state.filterCheck === v ? 'selected' : ''}>${l}</option>`).join('')}
+            </select>
+            <span id="rowCount" class="text-xs font-mono text-[#9BA8C2] whitespace-nowrap"></span>
+          </div>
           <div class="mt-4 overflow-x-auto bg-[#0D1528] border border-white/10 rounded-xl">
             <table class="w-full text-sm text-left">
-              <thead class="text-xs text-[#9BA8C2] border-b border-white/10"><tr><th class="p-3">ID</th><th class="p-3">Participant</th><th class="p-3">Places</th><th class="p-3">Paiement</th><th class="p-3">Entrée</th></tr></thead>
-              <tbody class="divide-y divide-white/5">
-                ${state.participants.map(p => `<tr><td class="p-3 font-mono text-xs">${esc(p.ticket_code)}</td><td class="p-3">${esc(p.full_name)}<div class="text-xs text-[#9BA8C2]">${esc(p.phone)}</div></td><td class="p-3 font-mono">${p.seats} (${fcfa(p.amount_fcfa)})</td><td class="p-3">${esc(p.payment_status)}</td><td class="p-3">${esc(p.checkin_status)}</td></tr>`).join('')}
-              </tbody>
+              <thead class="text-xs text-[#9BA8C2] border-b border-white/10"><tr><th class="p-3">ID</th><th class="p-3">Participant</th><th class="p-3">Places</th><th class="p-3">Paiement</th><th class="p-3">Entrée</th><th class="p-3">Actions</th></tr></thead>
+              <tbody id="rows" class="divide-y divide-white/5"></tbody>
             </table>
           </div>`;
       } else if (state.tab === 'scanner') {
@@ -191,7 +341,7 @@
               <input id="manualCode" placeholder="ID billet ou téléphone" class="flex-1 px-3 py-2.5 rounded-lg bg-[#0D1528] border border-white/15 text-sm font-mono" />
               <button class="px-4 py-2.5 rounded-lg bg-white/10 text-sm font-semibold">Vérifier</button>
             </form>
-            ${state.scanResult ? `<div class="p-6 rounded-2xl text-center border ${state.scanResult.status==='VALID'?'bg-emerald-950/90 border-emerald-500 text-emerald-100':state.scanResult.status==='UNPAID'?'bg-amber-950/90 border-amber-500 text-amber-100':'bg-red-950/90 border-red-500 text-red-100'}"><p class="text-xs font-semibold tracking-wider">${esc(state.scanResult.label)}</p><p class="text-xl font-bold mt-2">${esc(state.scanResult.message)}</p></div>` : ''}
+            ${state.scanResult ? `<div class="p-6 rounded-2xl text-center border ${state.scanResult.status==='VALID'?'bg-emerald-950/90 border-emerald-500 text-emerald-100':state.scanResult.status==='UNPAID'?'bg-amber-950/90 border-amber-500 text-amber-100':'bg-red-950/90 border-red-500 text-red-100'}"><p class="text-xs font-semibold tracking-wider">${esc(state.scanResult.label)}</p><p class="text-xl font-bold mt-2">${esc(state.scanResult.message)}</p>${state.scanResult.participant ? `<p class="mt-2 text-sm">${esc(state.scanResult.participant.full_name)} · <b>${Number(state.scanResult.participant.seats)} place(s)</b> · Table : ${esc(state.scanResult.participant.table_name || 'libre')}</p>` : ''}</div>` : ''}
           </div>`;
       } else {
         body = `
@@ -199,8 +349,9 @@
             <h2 class="text-lg font-semibold">Paramètres & Secours</h2>
             <p class="text-sm text-[#9BA8C2]">Poste actif : <span class="font-mono text-white">${esc(state.agentName)}</span></p>
             <div class="flex flex-wrap gap-3">
-              <button onclick="window.print()" class="px-4 py-2.5 rounded-lg border border-[#D4AF37]/50 text-[#D4AF37] text-sm">Imprimer liste de secours</button>
+              <button onclick="attempt(printList)" class="px-4 py-2.5 rounded-lg border border-[#D4AF37]/50 text-[#D4AF37] text-sm">Imprimer liste de secours</button>
               <button onclick="resetScans()" class="px-4 py-2.5 rounded-lg border border-red-500/50 text-red-300 text-sm">Réinitialiser les scans</button>
+              <button onclick="eraseAll()" class="px-4 py-2.5 rounded-lg bg-red-700 text-white text-sm">Effacer les données de test</button>
               <button onclick="logout()" class="px-4 py-2.5 rounded-lg border border-white/20 text-sm">Déconnexion</button>
             </div>
           </div>`;
@@ -219,43 +370,264 @@
           <button onclick="setTab('scanner')" class="${state.tab==='scanner'?'text-[#D4AF37]':'text-[#9BA8C2]'}">Scanner</button>
           <button onclick="setTab('settings')" class="${state.tab==='settings'?'text-[#D4AF37]':'text-[#9BA8C2]'}">Outils</button>
         </nav>`;
+      renderRows();
     }
 
-    window.setTab = (t) => { stopCam(); state.tab = t; render(); };
-    window.handleAuth = handleAuth;
-    window.handleAdd = async (e) => {
-      e.preventDefault();
-      const fd = new FormData(e.target);
-      await apiFetch('participants', { method: 'POST', body: JSON.stringify(Object.fromEntries(fd)) });
-      e.target.reset();
-      await refreshAll();
+    window.setTab = async (t) => {
+      await stopCam();
+      state.tab = t; state.scanResult = null;
+      render();
+      if (t === 'dashboard') await refreshStats();
+      if (t === 'tickets') await attempt(refreshParticipants);
     };
-    window.handleManualScan = async (e) => {
+    window.handleAuth = handleAuth;
+    window.closeModal = closeModal;
+    window.setFilter = (key, value) => { state[key] = value; renderRows(); };
+
+    window.handleAdd = (e) => {
+      e.preventDefault();
+      const form = e.target;
+      return attempt(async () => {
+        const res = await apiFetch('participants', { method: 'POST', body: JSON.stringify(Object.fromEntries(new FormData(form))) });
+        form.reset();
+        toast('Billet ' + res.participant.ticket_code + ' créé.');
+        await refreshParticipants();
+      });
+    };
+
+    let currentTicket = null; // { participant, blob }
+    window.openTicket = (id) => attempt(async () => {
+      const p = findParticipant(id);
+      const canvas = await drawTicket(p);
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+      currentTicket = { participant: p, blob };
+      openModal(`
+        <h2 class="text-lg font-semibold">${esc(p.full_name)}</h2>
+        ${p.payment_status === 'PAYÉ' ? '' : '<p class="text-sm text-amber-300">Paiement en attente : ce billet sera refusé à l’entrée tant qu’il n’est pas réglé.</p>'}
+        <img src="${canvas.toDataURL('image/png')}" alt="Billet ${esc(p.ticket_code)}" class="w-full rounded-lg" />
+        <div class="flex flex-wrap gap-3">
+          <button onclick="downloadTicket()" class="flex-1 py-3 rounded-lg bg-[#D4AF37] text-[#060B18] font-semibold text-sm">Télécharger l’image</button>
+          <button onclick="shareTicket()" class="flex-1 py-3 rounded-lg border border-[#D4AF37]/50 text-[#D4AF37] text-sm">Partager (WhatsApp…)</button>
+        </div>`);
+    });
+    window.downloadTicket = () => {
+      const url = URL.createObjectURL(currentTicket.blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = currentTicket.participant.ticket_code + '.png';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    };
+    window.shareTicket = async () => {
+      const { participant: p, blob } = currentTicket;
+      const file = new File([blob], p.ticket_code + '.png', { type: 'image/png' });
+      if (!navigator.canShare || !navigator.canShare({ files: [file] })) {
+        toast('Partage non disponible sur cet appareil : l’image est téléchargée.');
+        return downloadTicket();
+      }
+      try {
+        await navigator.share({ files: [file], title: state.event.eventName, text: state.event.eventName + ' — Billet ' + p.ticket_code + ' — ' + p.full_name });
+      } catch (e) { if (e.name !== 'AbortError') toast('Partage impossible. Téléchargez l’image.'); }
+    };
+
+    window.openPayment = (id) => {
+      const p = findParticipant(id);
+      const choice = (label, status, method, cls) => `<button onclick="savePayment(${id}, '${status}', '${method}')" class="w-full py-3 rounded-lg text-sm ${cls}">${label}</button>`;
+      const gold = 'bg-[#D4AF37] text-[#060B18] font-semibold';
+      openModal(`
+        <h2 class="text-lg font-semibold">Paiement — ${esc(p.full_name)}</h2>
+        <p class="text-sm text-[#9BA8C2]">${esc(p.ticket_code)} · ${fcfa(p.amount_fcfa)} · Statut actuel : ${esc(p.payment_status)}</p>
+        ${choice('Payé en espèces', 'PAYÉ', 'Espèces', gold)}
+        ${choice('Payé par Mobile Money', 'PAYÉ', 'Mobile Money', gold)}
+        ${choice('Payé par virement', 'PAYÉ', 'Virement', gold)}
+        ${p.payment_status === 'PAYÉ' ? choice('Remettre en attente', 'EN ATTENTE', p.payment_method, 'border border-amber-500/50 text-amber-300') : ''}`);
+    };
+    window.savePayment = (id, status, method) => attempt(async () => {
+      // table_name doit être renvoyé : l'API l'efface s'il manque
+      await apiFetch('participants/update', { method: 'POST', body: JSON.stringify({ id, payment_status: status, payment_method: method, table_name: findParticipant(id).table_name || '' }) });
+      closeModal();
+      toast('Paiement mis à jour.');
+      await refreshParticipants();
+    });
+
+    window.removeParticipant = (id) => attempt(async () => {
+      const p = findParticipant(id);
+      if (!confirm('Supprimer définitivement le billet ' + p.ticket_code + ' de ' + p.full_name + ' ?')) return;
+      await apiFetch('participants/delete', { method: 'POST', body: JSON.stringify({ id }) });
+      toast('Billet supprimé.');
+      await refreshParticipants();
+    });
+
+    // ---- Import CSV ----
+    // Découpe tout le texte, y compris les cellules entre guillemets contenant des retours à la ligne
+    function splitCsv(text, delimiter) {
+      const rows = [[]];
+      let cell = '', quoted = false;
+      const endCell = () => { rows[rows.length - 1].push(cell.trim()); cell = ''; };
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (quoted) {
+          if (ch !== '"') cell += ch;
+          else if (text[i + 1] === '"') { cell += '"'; i++; }
+          else quoted = false;
+        } else if (ch === '"' && cell.trim() === '') { quoted = true; cell = ''; }
+        else if (ch === delimiter) endCell();
+        else if (ch === '\n') { endCell(); rows.push([]); }
+        else if (ch !== '\r') cell += ch;
+      }
+      endCell();
+      return rows;
+    }
+
+    const guestKey = r => norm(r.full_name).replace(/\s+/g, ' ') + '|' + String(r.phone).replace(/\D/g, '');
+
+    function parseGuests(text) {
+      const firstLine = text.split('\n', 1)[0];
+      const delimiter = [';', ',', '\t'].sort((a, b) => firstLine.split(b).length - firstLine.split(a).length)[0];
+      const table = splitCsv(text, delimiter);
+      const heads = table[0].map(norm);
+      const find = (re, not) => heads.findIndex(h => re.test(h) && !(not && not.test(h)));
+      const col = {
+        first: find(/\bprenoms?\b/, /\bnoms?\b/),
+        name: find(/\bnoms?\b|\bname\b|\binvites?\b|\bparticipants?\b/),
+        phone: find(/\btel|phone|numero|whatsapp|mobile/, /mode|moyen|money|billet|table/),
+        email: find(/mail|courriel/),
+        seats: find(/place|seat|nombre|quantite/),
+        table: find(/table/),
+        method: find(/mode|moyen|method/),
+        status: find(/paiement|paye|payment/, /mode|moyen|method|montant/)
+      };
+      if (col.status < 0) col.status = find(/statut|status/, /entree/);
+      if ((col.name < 0 && col.first < 0) || col.phone < 0) {
+        throw new Error('Colonnes « Nom complet » et « Telephone » introuvables sur la première ligne. Utilisez le modèle CSV.');
+      }
+      const seen = new Set(state.participants.map(guestKey));
+      const rows = [], errors = [];
+      let duplicates = 0;
+      table.slice(1).forEach((cells, i) => {
+        if (cells.every(c => !c)) return;
+        const get = key => col[key] < 0 ? '' : (cells[col[key]] || '');
+        // L'export CSV ajoute une apostrophe devant les numéros commençant par +
+        const phone = get('phone').replace(/^'/, '');
+        const row = { full_name: [get('first'), get('name')].filter(Boolean).join(' '), phone, email: get('email'), table_name: get('table') };
+        const seats = get('seats') === '' ? 1 : Number(get('seats').replace(',', '.'));
+        const fail = reason => errors.push('Ligne ' + (i + 2) + (row.full_name ? ' (' + row.full_name + ')' : '') + ' : ' + reason);
+        if (!row.full_name) return fail('nom manquant');
+        if (!phone) return fail('téléphone manquant');
+        if (/\de\+?\d/i.test(phone) || phone.replace(/\D/g, '').length < 6) return fail('téléphone illisible « ' + phone + ' »');
+        if (!Number.isInteger(seats) || seats < 1 || seats > 20) return fail('nombre de places invalide (1 à 20)');
+        const key = guestKey(row);
+        if (seen.has(key)) { duplicates++; return; }
+        seen.add(key);
+        const method = norm(get('method'));
+        row.seats = seats;
+        // Dans le doute, « EN ATTENTE » : un billet n'est payé que si le fichier le dit clairement
+        row.payment_status = /^(payee?|paid|regle|reglee|oui)$/.test(norm(get('status'))) ? 'PAYÉ' : 'EN ATTENTE';
+        row.payment_method = /virement/.test(method) ? 'Virement' : /money|mobile|wave|momo/.test(method) ? 'Mobile Money' : 'Espèces';
+        rows.push(row);
+      });
+      return { rows, errors, duplicates };
+    }
+
+    let pendingImport = [];
+    window.openImport = (input) => attempt(async () => {
+      const file = input.files[0];
+      input.value = ''; // permet de rechoisir le même fichier après correction
+      if (!file) return;
+      const bytes = await file.arrayBuffer();
+      if (new Uint8Array(bytes, 0, Math.min(2, bytes.byteLength)).join() === '80,75') throw new Error('C’est un fichier Excel. Dans Excel : Enregistrer sous → CSV UTF-8.');
+      let text;
+      // Excel enregistre souvent les CSV en Windows-1252 et non en UTF-8
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+      catch { text = new TextDecoder('windows-1252').decode(bytes); }
+      await refreshParticipants(); // pour comparer les doublons à la liste à jour
+      const { rows, errors, duplicates } = parseGuests(text.trim());
+      pendingImport = rows;
+      const paid = rows.filter(r => r.payment_status === 'PAYÉ').length;
+      openModal(`
+        <h2 class="text-lg font-semibold">Importer ${esc(file.name)}</h2>
+        <p class="text-sm"><b>${rows.length} billet(s) à créer</b> : ${paid} payé(s), ${rows.length - paid} en attente · ${rows.reduce((n, r) => n + r.seats, 0)} place(s)</p>
+        ${duplicates ? `<p class="text-sm text-[#9BA8C2]">${duplicates} doublon(s) ignoré(s) (même nom et même téléphone).</p>` : ''}
+        ${errors.length ? `<div class="text-sm text-amber-300 max-h-40 overflow-y-auto"><b>${errors.length} ligne(s) ne seront pas importées :</b><br>${errors.map(esc).join('<br>')}</div>` : ''}
+        ${rows.length ? `<div class="overflow-auto max-h-72 border border-white/10 rounded-lg"><table class="w-full text-xs text-left">
+          <thead class="text-[#9BA8C2]"><tr><th class="p-2">Nom</th><th class="p-2">Téléphone</th><th class="p-2">Places</th><th class="p-2">Table</th><th class="p-2">Paiement</th></tr></thead>
+          <tbody class="divide-y divide-white/5">${rows.map(r => `<tr><td class="p-2">${esc(r.full_name)}</td><td class="p-2">${esc(r.phone)}</td><td class="p-2">${r.seats}</td><td class="p-2">${esc(r.table_name)}</td><td class="p-2">${r.payment_status}${r.payment_status === 'PAYÉ' ? ' · ' + r.payment_method : ''}</td></tr>`).join('')}</tbody>
+        </table></div>
+        <button id="importBtn" onclick="confirmImport()" class="w-full py-3 rounded-lg bg-[#D4AF37] text-[#060B18] font-semibold text-sm">Importer ${rows.length} billet(s)</button>` : ''}`);
+    });
+    window.confirmImport = () => attempt(async () => {
+      const button = document.getElementById('importBtn');
+      button.disabled = true; // évite un double import sur double clic
+      button.textContent = 'Import en cours…';
+      try {
+        const res = await apiFetch('participants/import', { method: 'POST', body: JSON.stringify({ rows: pendingImport }) });
+        closeModal();
+        toast(res.imported + ' billet(s) importé(s).');
+      } catch (e) {
+        closeModal();
+        throw new Error('Import non confirmé : ' + e.message + ' Vérifiez la liste avant de recommencer.');
+      } finally { await refreshParticipants(); }
+    });
+    window.downloadCsvTemplate = () => {
+      const csv = '\uFEFFNom complet;Telephone;Email;Places;Table;Statut paiement;Mode paiement\r\nExemple à remplacer;07 00 00 00 00;;2;Table 1;EN ATTENTE;Espèces\r\n';
+      const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+      const a = document.createElement('a');
+      a.href = url; a.download = 'modele-invites-gala31.csv';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    };
+
+    async function submitScan(code) {
+      const res = await apiFetch('scan', { method: 'POST', body: JSON.stringify({ code, agentName: state.agentName }) });
+      state.scanResult = res;
+      playTone(res.status);
+      render();
+    }
+    window.handleManualScan = (e) => {
       e.preventDefault();
       const code = document.getElementById('manualCode').value.trim();
       if (!code) return;
-      const res = await apiFetch('scan', { method: 'POST', body: JSON.stringify({ code, agentName: state.agentName }) });
-      state.scanResult = res; playTone(res.status); await refreshAll();
+      return attempt(async () => { await stopCam(); await submitScan(code); });
     };
     window.startCam = async () => {
-      if (state.scanning || !window.Html5Qrcode) return;
+      if (state.scanning) return;
+      if (!window.Html5Qrcode) return toast('Lecteur QR non chargé. Vérifiez la connexion Internet.');
+      state.scanResult = null;
+      render();
       state.scanner = new Html5Qrcode('reader');
       state.scanning = true;
-      await state.scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: 220 }, async (text) => {
-        await stopCam();
-        const res = await apiFetch('scan', { method: 'POST', body: JSON.stringify({ code: text, agentName: state.agentName }) });
-        state.scanResult = res; playTone(res.status); await refreshAll();
-      });
+      let handled = false; // une seule validation par lecture, même si la caméra voit le code deux fois
+      try {
+        await state.scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: 220 }, (text) => {
+          if (handled) return;
+          handled = true;
+          attempt(async () => { await stopCam(); await submitScan(text); });
+        }, () => {});
+      } catch {
+        state.scanning = false;
+        toast('Caméra inaccessible. Autorisez-la dans le navigateur ou utilisez la saisie manuelle.');
+      }
     };
-    window.stopCam = async () => {
+    async function stopCam() {
       if (state.scanner && state.scanning) { try { await state.scanner.stop(); } catch {} state.scanning = false; }
-    };
-    window.resetScans = async () => {
-      await apiFetch('reset', { method: 'POST', body: JSON.stringify({ mode: 'scans' }) });
-      await refreshAll();
-    };
+    }
+    window.stopCam = stopCam;
+
+    window.resetScans = () => attempt(async () => {
+      if (!confirm('Remettre tous les billets à « NON SCANNÉ » et vider le journal des scans ?')) return;
+      const res = await apiFetch('reset', { method: 'POST', body: JSON.stringify({ mode: 'scans' }) });
+      toast(res.message);
+    });
+    window.eraseAll = () => attempt(async () => {
+      await refreshParticipants();
+      const answer = prompt('Ceci supprime définitivement LES ' + state.participants.length + ' BILLETS, y compris les vrais invités, et tout le journal des scans.\n\nTapez EFFACER pour confirmer.');
+      if (answer === null) return;
+      if (answer.trim().toUpperCase() !== 'EFFACER') return toast('Rien n’a été effacé.');
+      const res = await apiFetch('reset', { method: 'POST', body: JSON.stringify({ mode: 'all' }) });
+      toast(res.message);
+      await refreshParticipants();
+    });
     window.logout = async () => {
-      await apiFetch('auth/logout', { method: 'POST' });
+      await attempt(() => apiFetch('auth/logout', { method: 'POST' }));
       state.token = null; state.authenticated = false; render();
     };
 

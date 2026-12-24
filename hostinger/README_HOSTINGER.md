@@ -37,4 +37,13 @@ Ouvrez `config.php` et renseignez :
 1. Dans hPanel, ouvrez **Avancé → SSL** et activez le certificat SSL gratuit Hostinger.
 2. Accédez à `https://gala.mondomaine.com` depuis votre smartphone.
 3. Créez/saisissez le code PIN bénévole, nommez le poste (`ENTREE-1`, `ENTREE-2`) et autorisez la caméra pour tester un scan QR code.
-4. Avant le jour J, utilisez **Paramètres → Réinitialiser les scans** (ou effacer les tests) pour partir d'une liste propre.
+4. **Avant de saisir les vrais invités**, utilisez **Paramètres → Effacer les données de test** : ce bouton supprime tous les billets, dont les 5 invités de démonstration (4 sont marqués « payé » et seraient acceptés à l'entrée).
+5. Si vous faites ensuite des essais de scan avec de vrais billets, utilisez **Paramètres → Réinitialiser les scans** avant l'ouverture des portes.
+6. Le jour J, imprimez la liste depuis **Paramètres → Imprimer liste de secours**.
+
+## Importer une liste d'invités (CSV)
+1. Dans **Participants**, cliquez sur **Télécharger le modèle CSV**, ouvrez-le dans Excel et remplacez la ligne d'exemple.
+2. Colonnes obligatoires : `Nom complet` et `Telephone`. Facultatives : `Email`, `Places` (1 à 20), `Table`, `Statut paiement`, `Mode paiement`.
+3. Mettez la colonne `Telephone` au format **Texte** dans Excel, sinon les zéros du début disparaissent.
+4. Un billet n'est importé comme payé que si `Statut paiement` contient `PAYÉ` (ou `réglé`, `oui`). Sinon, il est mis en attente.
+5. Enregistrez en **CSV UTF-8**, cliquez sur **Importer une liste CSV**, puis vérifiez l'aperçu avant de valider. Les doublons (même nom et même téléphone) sont ignorés.
