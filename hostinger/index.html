@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dîner Gala du 31 Décembre — Billetterie & Contrôle d'accès</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=IBM+Plex+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    body { font-family: 'Plus Jakarta Sans', system-ui, sans-serif; background: #060B18; color: #F8F5EC; }
+    .font-display { font-family: 'Cormorant Garamond', Georgia, serif; }
+    .font-mono { font-family: 'IBM Plex Mono', monospace; font-variant-numeric: tabular-nums; }
+    @media print { .no-print { display: none !important; } body { background: #fff !important; color: #000 !important; } }
+  </style>
+</head>
+<body class="min-h-screen pb-24 md:pb-10">
+  <div id="app" class="max-w-6xl mx-auto px-4 py-6"></div>
+
+  <script>
+    // Frontend autonome compatible hébergement mutualisé Hostinger (sans build Node.js)
+    const API = 'api.php?action=';
+    const state = {
+      token: null,
+      configured: true,
+      authenticated: false,
+      agentName: localStorage.getItem('gala_agent') || 'ENTREE-1',
+      tab: 'dashboard',
+      stats: null,
+      participants: [],
+      search: '',
+      filterPay: '',
+      filterCheck: '',
+      scanResult: null,
+      error: '',
+      scanner: null,
+      scanning: false
+    };
+
+    const fcfa = n => new Intl.NumberFormat('fr-FR').format(Number(n || 0)) + ' FCFA';
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+
+    async function apiFetch(action, options = {}) {
+      const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+      if (state.token) headers.Authorization = 'Bearer ' + state.token;
+      const res = await fetch(API + action, { ...options, headers });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401 && action !== 'auth/login' && action !== 'auth/status') {
+        state.token = null; state.authenticated = false; render();
+      }
+      if (!res.ok) throw new Error(data.error || 'Erreur réseau');
+      return data;
+    }
+
+    function playTone(type) {
+      try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.connect(gain); gain.connect(ctx.destination);
+        osc.frequency.value = type === 'VALID' ? 880 : type === 'UNPAID' ? 440 : 220;
+        osc.type = type === 'VALID' ? 'sine' : 'square';
+        gain.gain.value = 0.12;
+        osc.start();
+        setTimeout(() => { osc.stop(); ctx.close(); }, type === 'VALID' ? 180 : 360);
+      } catch {}
+    }
+
+    async function init() {
+      try {
+        const status = await apiFetch('auth/status');
+        state.configured = status.configured;
+        state.authenticated = status.authenticated;
+        if (state.authenticated) await refreshAll();
+      } catch (e) { state.error = e.message; }
+      render();
+      setInterval(() => { if (state.authenticated && state.tab === 'dashboard') refreshStats(); }, 6000);
+    }
+
+    async function refreshStats() {
+      try { state.stats = await apiFetch('stats'); render(); } catch {}
+    }
+
+    async function refreshParticipants() {
+      const q = new URLSearchParams({ search: state.search, payment: state.filterPay, checkin: state.filterCheck });
+      const data = await apiFetch('participants&' + q.toString());
+      state.participants = data.participants || [];
+      render();
+    }
+
+    async function refreshAll() {
+      await Promise.all([refreshStats(), refreshParticipants()]);
+    }
+
+    function renderAuth() {
+      return `
+        <div class="min-h-[80vh] flex items-center justify-center">
+          <div class="w-full max-w-md bg-[#0D1528] border border-[#D4AF37]/25 rounded-2xl p-8">
+            <h1 class="font-display text-4xl text-[#D4AF37] font-semibold">Dîner Gala du 31</h1>
+            <p class="text-sm text-[#9BA8C2] mt-2">${state.configured ? 'Accès réservé aux bénévoles et à l’équipe d’accueil.' : 'Premier lancement : définissez votre code PIN bénévole.'}</p>
+            ${state.error ? `<p class="mt-4 text-sm text-red-400">${esc(state.error)}</p>` : ''}
+            <form onsubmit="handleAuth(event)" class="mt-6 space-y-4">
+              <div>
+                <label class="block text-xs text-[#9BA8C2] mb-1">Nom du poste de scan</label>
+                <input name="agent" value="${esc(state.agentName)}" required class="w-full px-3 py-2.5 rounded-lg bg-[#060B18] border border-white/15 text-sm text-white" />
+              </div>
+              <div>
+                <label class="block text-xs text-[#9BA8C2] mb-1">Code PIN (4 à 32 caractères)</label>
+                <input name="pin" type="password" required minlength="4" class="w-full px-3 py-2.5 rounded-lg bg-[#060B18] border border-white/15 text-sm text-white font-mono" />
+              </div>
+              <button class="w-full py-3 rounded-lg bg-[#D4AF37] text-[#060B18] font-semibold text-sm hover:bg-[#E5C454]">
+                ${state.configured ? 'Ouvrir la billetterie' : 'Enregistrer le PIN et démarrer'}
+              </button>
+            </form>
+          </div>
+        </div>`;
+    }
+
+    async function handleAuth(e) {
+      e.preventDefault();
+      state.error = '';
+      const fd = new FormData(e.target);
+      const pin = fd.get('pin');
+      const agentName = fd.get('agent') || 'ENTREE-1';
+      try {
+        const res = await apiFetch(state.configured ? 'auth/login' : 'auth/setup', {
+          method: 'POST',
+          body: JSON.stringify({ pin, agentName })
+        });
+        state.token = res.token;
+        state.agentName = res.agentName;
+        state.configured = true;
+        state.authenticated = true;
+        localStorage.setItem('gala_agent', agentName);
+        await refreshAll();
+      } catch (err) { state.error = err.message; render(); }
+    }
+
+    function render() {
+      const root = document.getElementById('app');
+      if (!state.authenticated) { root.innerHTML = renderAuth(); return; }
+      const s = state.stats || { totalTickets: 0, paidTickets: 0, pendingTickets: 0, totalRevenueFcfa: 0, checkedInTickets: 0, attendanceRate: 0, recentLogs: [] };
+      const navBtn = (id, label) => `<button onclick="setTab('${id}')" class="px-3 py-2 text-sm whitespace-nowrap border-b-2 transition ${state.tab===id ? 'border-[#D4AF37] text-[#D4AF37] font-semibold' : 'border-transparent text-[#9BA8C2] hover:text-white'}">${label}</button>`;
+
+      let body = '';
+      if (state.tab === 'dashboard') {
+        body = `
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mt-6">
+            <div class="bg-[#0D1528] border border-white/10 rounded-xl p-5"><p class="text-xs text-[#9BA8C2]">Billets émis</p><p class="text-3xl font-mono mt-1">${s.totalTickets}</p><p class="text-xs text-[#9BA8C2] mt-1">${s.paidTickets} payés · ${s.pendingTickets} en attente</p></div>
+            <div class="bg-[#0D1528] border border-white/10 rounded-xl p-5"><p class="text-xs text-[#9BA8C2]">Recettes encaissées</p><p class="text-2xl font-mono text-[#D4AF37] mt-1">${fcfa(s.totalRevenueFcfa)}</p></div>
+            <div class="bg-[#0D1528] border border-white/10 rounded-xl p-5"><p class="text-xs text-[#9BA8C2]">Invités entrés</p><p class="text-3xl font-mono mt-1">${s.checkedInTickets}</p></div>
+            <div class="bg-[#0D1528] border border-white/10 rounded-xl p-5"><p class="text-xs text-[#9BA8C2]">Taux de présence</p><p class="text-3xl font-mono mt-1">${s.attendanceRate}%</p></div>
+          </div>
+          <div class="mt-6 bg-[#0D1528] border border-white/10 rounded-xl p-5">
+            <div class="flex justify-between text-xs text-[#9BA8C2] mb-2"><span>Progression des arrivées</span><span class="font-mono">${s.checkedInTickets} / ${s.paidTickets}</span></div>
+            <div class="h-2.5 bg-[#060B18] rounded-full overflow-hidden"><div class="h-full bg-[#D4AF37]" style="width:${Math.min(100, s.attendanceRate)}%"></div></div>
+          </div>
+          <div class="mt-6 bg-[#0D1528] border border-white/10 rounded-xl p-5">
+            <h2 class="text-lg font-semibold mb-3">Derniers scans</h2>
+            <div class="divide-y divide-white/10 text-sm">
+              ${(s.recentLogs || []).map(l => `<div class="py-2.5 flex justify-between gap-4"><div><span class="font-semibold">${esc(l.guest_name || l.ticket_code || 'Inconnu')}</span><p class="text-xs text-[#9BA8C2]">${esc(l.message)}</p></div><div class="text-right font-mono text-xs whitespace-nowrap text-[#9BA8C2]">${esc(l.result)} · ${esc(l.agent_name)}</div></div>`).join('') || '<p class="text-[#9BA8C2]">Aucun scan enregistré.</p>'}
+            </div>
+          </div>`;
+      } else if (state.tab === 'tickets') {
+        body = `
+          <form onsubmit="handleAdd(event)" class="mt-6 bg-[#0D1528] border border-white/10 rounded-xl p-5 grid grid-cols-1 md:grid-cols-6 gap-3">
+            <input name="full_name" required placeholder="Nom complet" class="md:col-span-2 px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm" />
+            <input name="phone" required placeholder="Téléphone" class="px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm" />
+            <input name="seats" type="number" min="1" max="20" value="1" class="px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm" />
+            <select name="payment_status" class="px-3 py-2 rounded-lg bg-[#060B18] border border-white/15 text-sm"><option value="PAYÉ">PAYÉ</option><option value="EN ATTENTE">EN ATTENTE</option></select>
+            <button class="px-4 py-2 rounded-lg bg-[#D4AF37] text-[#060B18] font-semibold text-sm">Ajouter</button>
+          </form>
+          <div class="mt-4 overflow-x-auto bg-[#0D1528] border border-white/10 rounded-xl">
+            <table class="w-full text-sm text-left">
+              <thead class="text-xs text-[#9BA8C2] border-b border-white/10"><tr><th class="p-3">ID</th><th class="p-3">Participant</th><th class="p-3">Places</th><th class="p-3">Paiement</th><th class="p-3">Entrée</th></tr></thead>
+              <tbody class="divide-y divide-white/5">
+                ${state.participants.map(p => `<tr><td class="p-3 font-mono text-xs">${esc(p.ticket_code)}</td><td class="p-3">${esc(p.full_name)}<div class="text-xs text-[#9BA8C2]">${esc(p.phone)}</div></td><td class="p-3 font-mono">${p.seats} (${fcfa(p.amount_fcfa)})</td><td class="p-3">${esc(p.payment_status)}</td><td class="p-3">${esc(p.checkin_status)}</td></tr>`).join('')}
+              </tbody>
+            </table>
+          </div>`;
+      } else if (state.tab === 'scanner') {
+        body = `
+          <div class="mt-6 max-w-xl mx-auto space-y-4">
+            <div id="reader" class="rounded-xl overflow-hidden bg-[#0D1528] border border-white/10"></div>
+            <div class="flex gap-2">
+              <button onclick="startCam()" class="flex-1 py-3 rounded-lg bg-[#D4AF37] text-[#060B18] font-semibold text-sm">Activer caméra</button>
+              <button onclick="stopCam()" class="px-4 py-3 rounded-lg border border-white/20 text-sm">Arrêter</button>
+            </div>
+            <form onsubmit="handleManualScan(event)" class="flex gap-2">
+              <input id="manualCode" placeholder="ID billet ou téléphone" class="flex-1 px-3 py-2.5 rounded-lg bg-[#0D1528] border border-white/15 text-sm font-mono" />
+              <button class="px-4 py-2.5 rounded-lg bg-white/10 text-sm font-semibold">Vérifier</button>
+            </form>
+            ${state.scanResult ? `<div class="p-6 rounded-2xl text-center border ${state.scanResult.status==='VALID'?'bg-emerald-950/90 border-emerald-500 text-emerald-100':state.scanResult.status==='UNPAID'?'bg-amber-950/90 border-amber-500 text-amber-100':'bg-red-950/90 border-red-500 text-red-100'}"><p class="text-xs font-semibold tracking-wider">${esc(state.scanResult.label)}</p><p class="text-xl font-bold mt-2">${esc(state.scanResult.message)}</p></div>` : ''}
+          </div>`;
+      } else {
+        body = `
+          <div class="mt-6 max-w-xl bg-[#0D1528] border border-white/10 rounded-xl p-6 space-y-4">
+            <h2 class="text-lg font-semibold">Paramètres & Secours</h2>
+            <p class="text-sm text-[#9BA8C2]">Poste actif : <span class="font-mono text-white">${esc(state.agentName)}</span></p>
+            <div class="flex flex-wrap gap-3">
+              <button onclick="window.print()" class="px-4 py-2.5 rounded-lg border border-[#D4AF37]/50 text-[#D4AF37] text-sm">Imprimer liste de secours</button>
+              <button onclick="resetScans()" class="px-4 py-2.5 rounded-lg border border-red-500/50 text-red-300 text-sm">Réinitialiser les scans</button>
+              <button onclick="logout()" class="px-4 py-2.5 rounded-lg border border-white/20 text-sm">Déconnexion</button>
+            </div>
+          </div>`;
+      }
+
+      root.innerHTML = `
+        <header class="no-print flex items-center justify-between border-b border-white/10 pb-3">
+          <span class="font-display text-2xl font-semibold text-[#D4AF37]">Gala du 31</span>
+          <nav class="hidden md:flex gap-6">${navBtn('dashboard','Tableau de bord')}${navBtn('tickets','Participants')}${navBtn('scanner','Scanner QR')}${navBtn('settings','Paramètres')}</nav>
+          <span class="text-xs font-mono text-[#9BA8C2]">${esc(state.agentName)}</span>
+        </header>
+        <main>${body}</main>
+        <nav class="no-print md:hidden fixed bottom-0 left-0 right-0 bg-[#0D1528]/95 border-t border-white/10 grid grid-cols-4 h-16 items-center text-xs">
+          <button onclick="setTab('dashboard')" class="${state.tab==='dashboard'?'text-[#D4AF37]':'text-[#9BA8C2]'}">Accueil</button>
+          <button onclick="setTab('tickets')" class="${state.tab==='tickets'?'text-[#D4AF37]':'text-[#9BA8C2]'}">Billets</button>
+          <button onclick="setTab('scanner')" class="${state.tab==='scanner'?'text-[#D4AF37]':'text-[#9BA8C2]'}">Scanner</button>
+          <button onclick="setTab('settings')" class="${state.tab==='settings'?'text-[#D4AF37]':'text-[#9BA8C2]'}">Outils</button>
+        </nav>`;
+    }
+
+    window.setTab = (t) => { stopCam(); state.tab = t; render(); };
+    window.handleAuth = handleAuth;
+    window.handleAdd = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      await apiFetch('participants', { method: 'POST', body: JSON.stringify(Object.fromEntries(fd)) });
+      e.target.reset();
+      await refreshAll();
+    };
+    window.handleManualScan = async (e) => {
+      e.preventDefault();
+      const code = document.getElementById('manualCode').value.trim();
+      if (!code) return;
+      const res = await apiFetch('scan', { method: 'POST', body: JSON.stringify({ code, agentName: state.agentName }) });
+      state.scanResult = res; playTone(res.status); await refreshAll();
+    };
+    window.startCam = async () => {
+      if (state.scanning || !window.Html5Qrcode) return;
+      state.scanner = new Html5Qrcode('reader');
+      state.scanning = true;
+      await state.scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: 220 }, async (text) => {
+        await stopCam();
+        const res = await apiFetch('scan', { method: 'POST', body: JSON.stringify({ code: text, agentName: state.agentName }) });
+        state.scanResult = res; playTone(res.status); await refreshAll();
+      });
+    };
+    window.stopCam = async () => {
+      if (state.scanner && state.scanning) { try { await state.scanner.stop(); } catch {} state.scanning = false; }
+    };
+    window.resetScans = async () => {
+      await apiFetch('reset', { method: 'POST', body: JSON.stringify({ mode: 'scans' }) });
+      await refreshAll();
+    };
+    window.logout = async () => {
+      await apiFetch('auth/logout', { method: 'POST' });
+      state.token = null; state.authenticated = false; render();
+    };
+
+    init();
+  </script>
+</body>
+</html>

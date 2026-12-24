@@ -1,0 +1,36 @@
+# ============================================================================
+# .htaccess — Dîner Gala du 31 Décembre (Hostinger Apache / LiteSpeed)
+# ============================================================================
+
+Options -Indexes
+
+# 1. Forcer HTTPS (obligatoire pour la caméra QR sur Android & iOS)
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteCond %{HTTPS} !=on
+    RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+</IfModule>
+
+# 2. Bloquer l'accès HTTP direct aux fichiers sensibles
+<FilesMatch "^(config\.php|schema\.sql|README_HOSTINGER\.md|\.env)$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+# 3. Transmettre l'en-tête Authorization à PHP (nécessaire sur certains serveurs FastCGI/LiteSpeed)
+<IfModule mod_rewrite.c>
+    RewriteCond %{HTTP:Authorization} .
+    RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+</IfModule>
+
+# 4. En-têtes de sécurité de base
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+    Header always set Permissions-Policy "camera=(self)"
+</IfModule>

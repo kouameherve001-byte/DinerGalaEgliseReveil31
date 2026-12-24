@@ -1,0 +1,6 @@
+{
+  "name": "Gala du 31 — Billetterie & Contrôle d'accès",
+  "description": "Gestion de billetterie électronique, QR codes sécurisés, contrôle d'accès en temps réel et pack de déploiement Hostinger PHP/MySQL pour le Dîner Gala du 31 Décembre.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
